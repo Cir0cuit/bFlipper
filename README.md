@@ -4,7 +4,7 @@
 
 [![Latest release](https://img.shields.io/github/v/release/Cir0cuit/bFlipper)](https://github.com/Cir0cuit/bFlipper/releases)
 [![CI](https://github.com/Cir0cuit/bFlipper/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/Cir0cuit/bFlipper/actions/workflows/ci.yml?query=branch%3Adev)
-[![Licence: MIT](https://img.shields.io/github/license/Cir0cuit/bFlipper)](LICENSE)
+[![Licence: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![Platforms: Windows | Linux](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux-blue)](#install)
 
 Desktop companion app for the Flipper Zero on Windows and Linux, over USB and Bluetooth.
