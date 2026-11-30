@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 import threading
 import time
 from collections.abc import Iterator
@@ -108,6 +109,10 @@ def test_unchecked_checkbox_is_visible(qapp: QApplication, qtbot: Any, mode: str
         theme.apply("light")
 
 
+@pytest.mark.skipif(
+    sys.platform == "darwin",
+    reason="checked with the styles of Windows and Linux; the macOS style draws this dialog differently",
+)
 @pytest.mark.parametrize("mode", ["dark", "light"])
 def test_qt_file_dialog_keeps_its_toolbar_icons(qapp: QApplication, qtbot: Any, tmp_path: Path, mode: str) -> None:
     """Qt's own file dialog opens where the desktop offers none; its six tool buttons were blank.

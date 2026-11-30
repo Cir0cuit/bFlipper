@@ -55,11 +55,11 @@ class Round:
 def stress_round(device: FlipperDevice, _ctx: JobContext) -> Round:
     """Device job: write random bytes to :data:`TEST_PATH`, read them back and compare."""
     data = os.urandom(BUFFER_SIZE)
-    start = time.monotonic()
+    start = time.perf_counter()
     device.storage_write(TEST_PATH, data)
-    written = time.monotonic()
+    written = time.perf_counter()
     back = device.storage_read(TEST_PATH)
-    done = time.monotonic()
+    done = time.perf_counter()
     return Round(back == data, len(data), written - start, done - written)
 
 
