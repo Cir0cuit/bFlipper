@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=bFlipper
+GenericName=Flipper Zero companion
+Comment=Manage a Flipper Zero over USB or Bluetooth
+Exec=bFlipper %U
+Icon=bflipper
+Terminal=false
+Categories=Utility;
+Keywords=flipper;nfc;rfid;infrared;sub-ghz;
+StartupNotify=true
+StartupWMClass=bFlipper

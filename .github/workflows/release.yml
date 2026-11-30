@@ -1,0 +1,480 @@
+name: Release
+
+# Tag a release on main and this builds, tests and publishes its files:
+#
+#   git tag v0.2.0 && git push origin v0.2.0
+#
+# A release has five files and SHA256SUMS.txt. From a private repository (a private fork) it
+# has three: the macOS builds are left out, see "Choose the systems to build for" below.
+#
+# The tag must be "v" plus __version__ in src/bflipper/__init__.py, a plain X.Y.Z: the in-app
+# update check compares these numbers alone, so a 0.2.0rc1 would never be offered 0.2.0.
+#
+# Every build uses the Python named in .python-version and the packages pinned in uv.lock.
+# Each built program is started once (packaging/smoke_test.py), also from the installer and
+# on a bare Linux system, before anything is published. "Run workflow" on a branch builds
+# and tests everything without publishing.
+#
+# Set the repository variable RELEASE_AS_PRERELEASE to "true" to publish the next release
+# as a pre-release, which shipped copies offer only when asked to.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # uv uses the Python that setup-python installed and never fetches one of its own.
+  UV_PYTHON_DOWNLOADS: never
+  UV_PYTHON_PREFERENCE: only-system
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      private: ${{ steps.visibility.outputs.private }}
+      matrix: ${{ steps.builds.outputs.matrix }}
+    steps:
+      # The whole history: the checks below compare the tag with main.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: resolve
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          declared=$(sed -nE 's/^__version__ = "([^"]+)"$/\1/p' src/bflipper/__init__.py)
+          if ! [[ "$declared" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::__version__ '$declared' is not a plain X.Y.Z release number"
+            exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            if [ "$GITHUB_REF_NAME" != "v$declared" ]; then
+              echo "::error::tag $GITHUB_REF_NAME does not match __version__ $declared"
+              exit 1
+            fi
+            # Releases are made from main: a tag on any other commit publishes nothing.
+            if ! git rev-parse --verify -q origin/main >/dev/null; then
+              echo "::error::main is not on GitHub; push main before the tag"
+              exit 1
+            fi
+            if ! git merge-base --is-ancestor HEAD origin/main; then
+              echo "::error::the commit of $GITHUB_REF_NAME is not on main"
+              exit 1
+            fi
+            # Shipped copies only ever move up, so a release below the newest one would
+            # reach nobody.
+            tags=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name')
+            newest=$(printf '%s\n' "$tags" | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } |
+              { grep -vxF "$GITHUB_REF_NAME" || true; } | sed 's/^v//' | sort -V | tail -n 1)
+            if [ -n "$newest" ] && [ "$(printf '%s\n%s\n' "$newest" "$declared" | sort -V | tail -n 1)" != "$declared" ]; then
+              echo "::error::$declared is not above the newest release, $newest"
+              exit 1
+            fi
+          fi
+          echo "version=$declared" >>"$GITHUB_OUTPUT"
+
+      # The event that started the run says whether the repository is private; GitHub is
+      # asked when it does not. Without a clear answer the run stops here.
+      - name: Ask whether the repository is private
+        id: visibility
+        shell: bash
+        env:
+          FROM_EVENT: ${{ github.event.repository.private }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          private="$FROM_EVENT"
+          if [ "$private" != "true" ] && [ "$private" != "false" ]; then
+            private=$(gh api "repos/$GITHUB_REPOSITORY" --jq '.private')
+          fi
+          if [ "$private" != "true" ] && [ "$private" != "false" ]; then
+            echo "::error::GitHub did not say whether $GITHUB_REPOSITORY is private"
+            exit 1
+          fi
+          echo "private=$private" >>"$GITHUB_OUTPUT"
+
+      # The rows of the build job. All five files are built, and a macOS build that fails
+      # blocks the release. In a private repository, where a minute on macOS takes about ten
+      # times as much of the monthly runner allowance as a minute on Linux, the macOS builds,
+      # which are untested, are left out and a release has three files. GitHub reports with
+      # every run whether the repository is private.
+      - name: Choose the systems to build for
+        id: builds
+        shell: bash
+        env:
+          PRIVATE: ${{ steps.visibility.outputs.private }}
+        run: |
+          # The runner image, the name of the build, the program that is started once and
+          # the kind of copy it has to report.
+          row() { printf '{"os": "%s", "target": "%s", "program": "%s", "kind": "%s"}' "$@"; }
+          rows=("$(row windows-latest windows dist/bFlipper/bFlipper.exe windows-portable)")
+          # Oldest supported image, so the AppImage links against the oldest glibc and still
+          # runs on newer distributions.
+          rows+=("$(row ubuntu-22.04 linux dist/bFlipper/bFlipper folder)")
+          if [ "$PRIVATE" != "true" ]; then
+            app=dist/bFlipper.app/Contents/MacOS/bFlipper
+            rows+=("$(row macos-15 macos-arm64 "$app" macos-app)")
+            rows+=("$(row macos-15-intel macos-x86_64 "$app" macos-app)")
+          fi
+          printf '%s\n' "${rows[@]}"
+          echo "matrix={\"include\": [$(IFS=,; echo "${rows[*]}")]}" >>"$GITHUB_OUTPUT"
+
+  # The test suite, with the Python and the packages of the release builds. The same limit
+  # as the test job of ci.yml: a run that is cut off here blocks the release.
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version-file: .python-version
+
+      # PySide6 loads these libraries to create widgets, even offscreen.
+      - name: Install Qt runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libegl1 libgl1 libfontconfig1 libxkbcommon-x11-0 libdbus-1-3 \
+            libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
+            libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0
+
+      # pip installs uv only when the file has one of the hashes in the requirements file.
+      - name: Install uv
+        run: python -m pip install --require-hashes -r packaging/requirements-uv.txt
+
+      # --locked: fail when uv.lock does not match pyproject.toml, never re-resolve.
+      - name: Install the locked environment
+        run: uv sync --locked --extra test
+
+      - name: Run the tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: uv run --no-sync pytest -q
+
+  build:
+    needs: version
+    strategy:
+      fail-fast: false
+      # The rows the version job chose, each with "os", "target", "program" and "kind".
+      matrix: ${{ fromJSON(needs.version.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      BFLIPPER_RELEASE_BUILD: "1"
+      BFLIPPER_BUILD_COMMIT: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version-file: .python-version
+
+      - name: Install uv
+        run: python -m pip install --require-hashes -r packaging/requirements-uv.txt
+
+      - name: Install the locked build environment
+        run: uv sync --locked --extra build
+
+      # PyInstaller bundles the libraries Qt's xcb plugin links against only
+      # when it finds them on the build host; a missing one is skipped with a
+      # warning and the AppImage then aborts on desktops that lack it too.
+      # Those are the first three lines. The rest lets the self-test start
+      # the program on this machine and is not bundled: OpenGL, and the
+      # libraries every desktop has in its own version (fontconfig, glib,
+      # X11, D-Bus, the Wayland client libraries). bflipper.spec takes those
+      # out of the bundle, whatever else this machine has installed. GTK is
+      # not installed here: Qt's GTK theme plugin comes with PySide6, and
+      # the GTK it uses is the one of the desktop the AppImage runs on.
+      - name: Install the libraries the AppImage bundles
+        if: matrix.target == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
+            libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-util1 \
+            libxcb-xinerama0 libxcb-xkb1 libxkbcommon-x11-0 \
+            libegl1 libgl1 libfontconfig1 libglib2.0-0 libx11-6 libx11-xcb1 \
+            libdbus-1-3 desktop-file-utils \
+            libwayland-client0 libwayland-cursor0 libwayland-egl1
+
+      - name: Build the bundle
+        run: uv run --no-sync pyinstaller --noconfirm --clean packaging/bflipper.spec
+
+      # The smoke test needs only the standard library, so it runs with the plain
+      # interpreter and the built program gets an environment without uv's additions.
+      - name: Start the bundle once
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          python packaging/smoke_test.py bundle "${{ matrix.program }}" \
+            --version "$VERSION" --kind "${{ matrix.kind }}"
+
+      # --- Windows: an Inno Setup installer, plus a portable ZIP -----------
+      # Inno Setup comes with the runner image; nothing is downloaded for it.
+      - name: Build the Windows installer and the portable ZIP
+        if: matrix.target == 'windows'
+        shell: pwsh
+        run: |
+          $iscc = Get-ChildItem -Path "${env:ProgramFiles(x86)}", "${env:ProgramFiles}", "${env:LOCALAPPDATA}\Programs" `
+            -Filter ISCC.exe -Recurse -Depth 2 -ErrorAction SilentlyContinue |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $iscc) { throw "Inno Setup (ISCC.exe) is not installed on this runner" }
+          Write-Host "Inno Setup $((Get-Item $iscc).VersionInfo.ProductVersion): $iscc"
+          & $iscc "/DAppVersion=$env:VERSION" packaging\windows\bflipper.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          Compress-Archive -Path dist\bFlipper\* `
+            -DestinationPath "dist\installer\bFlipper-$env:VERSION-windows-portable.zip"
+
+      # Installs, updates over a running bFlipper the way the in-app updater
+      # does, asks it to quit and uninstalls; user data must survive all of it.
+      - name: Install, update, quit and uninstall with the installer
+        if: matrix.target == 'windows'
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          python packaging/smoke_test.py installer \
+            "dist/installer/bFlipper-$VERSION-windows-setup.exe" --version "$VERSION"
+
+      - name: Start the portable copy
+        if: matrix.target == 'windows'
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          python packaging/smoke_test.py portable \
+            "dist/installer/bFlipper-$VERSION-windows-portable.zip" --version "$VERSION"
+
+      # --- Linux: an AppImage ----------------------------------------------
+      # appimagetool and the runtime it embeds are fixed releases, checked by
+      # their SHA-256, so the program that starts on a user's machine is the
+      # one that was tested.
+      - name: Build the AppImage
+        if: matrix.target == 'linux'
+        run: |
+          tools="$RUNNER_TEMP/appimage"
+          mkdir -p "$tools"
+          curl -fsSL -o "$tools/appimagetool" \
+            https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+          curl -fsSL -o "$tools/runtime-x86_64" \
+            https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
+          sha256sum -c - <<SUMS
+          ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  $tools/appimagetool
+          2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  $tools/runtime-x86_64
+          SUMS
+          chmod +x "$tools/appimagetool"
+          PATH="$tools:$PATH" APPIMAGE_RUNTIME="$tools/runtime-x86_64" \
+            packaging/linux/build-appimage.sh "$VERSION"
+          mkdir -p dist/installer
+          mv dist/*.AppImage dist/installer/
+
+      # Once unpacked, as on a system without FUSE, and once mounted by the
+      # runtime that was embedded above.
+      - name: Start the AppImage
+        if: matrix.target == 'linux'
+        timeout-minutes: 10
+        run: |
+          appimage="dist/installer/bFlipper-$VERSION-x86_64.AppImage"
+          python packaging/smoke_test.py bundle "$appimage" --version "$VERSION" --kind appimage --extract
+          python packaging/smoke_test.py bundle "$appimage" --version "$VERSION" --kind appimage
+
+      # The build machine has the libraries of Qt's xcb plugin, a user's desktop
+      # may not. This system has an X server and what the AppImage leaves to
+      # every desktop (OpenGL, fontconfig, glib, X11, D-Bus and the Wayland
+      # client libraries) and nothing else of them: the AppImage must open an
+      # X11 window with what it carries, and the plugin must find every
+      # library it links against. The system says it is a GNOME desktop and
+      # has no GTK: Qt cannot load its GTK theme plugin and must go on
+      # without it.
+      - name: Start the AppImage on a bare system
+        if: matrix.target == 'linux'
+        timeout-minutes: 15
+        run: |
+          out="$RUNNER_TEMP/bare"
+          mkdir -p "$out"
+          docker run --rm -i -e VERSION -v "$PWD/dist/installer:/in:ro" -v "$out:/out" \
+            ubuntu:22.04 bash -euo pipefail -s <<'CONTAINER'
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq xvfb libgl1 libegl1 libfontconfig1 libglib2.0-0 libx11-6 libx11-xcb1 libdbus-1-3 libwayland-client0 libwayland-cursor0 libwayland-egl1 >/dev/null
+          cp "/in/bFlipper-$VERSION-x86_64.AppImage" /tmp/bFlipper.AppImage
+          chmod +x /tmp/bFlipper.AppImage
+          cd /tmp
+          code=0
+          XDG_CURRENT_DESKTOP=GNOME BFLIPPER_SELFTEST_PLATFORM=xcb xvfb-run -a ./bFlipper.AppImage \
+            --appimage-extract-and-run --self-test=/out/report.json || code=$?
+          if [ "$code" -ne 0 ]; then
+            cat /out/report.json || true
+            echo "::error::the self-test on a bare system ended with exit code $code"
+            exit 1
+          fi
+          ./bFlipper.AppImage --appimage-extract >/dev/null
+          libraries=/tmp/squashfs-root/usr/bin/_internal
+          plugin=$(find "$libraries" -path "*/plugins/platforms/libqxcb.so" -print -quit)
+          [ -n "$plugin" ] || { echo "::error::the AppImage has no libqxcb.so"; exit 1; }
+          LD_LIBRARY_PATH="$libraries" ldd "$plugin" | tee /out/ldd.txt
+          if grep -q "not found" /out/ldd.txt; then
+            echo "::error::Qt's xcb plugin needs libraries that the AppImage does not carry"
+            exit 1
+          fi
+          CONTAINER
+          python packaging/smoke_test.py report "$out/report.json" --version "$VERSION" --kind appimage \
+            --theme-plugin none
+
+      # The AppImage is built on the oldest supported system and must also
+      # work with the libraries of a current one: its own C++ runtime, glib,
+      # fontconfig, GTK and OpenGL drivers are newer than anything the
+      # AppImage was built with. The self-test runs under an X server as on a
+      # GNOME desktop: Qt must load its GTK theme plugin with the GTK of this
+      # system and print no loader or fontconfig error, and the OpenGL
+      # drivers and GTK of this system must still load next to the libraries
+      # the AppImage carries.
+      - name: Start the AppImage on a current distribution
+        if: matrix.target == 'linux'
+        timeout-minutes: 15
+        run: |
+          out="$RUNNER_TEMP/current"
+          mkdir -p "$out"
+          docker run --rm -i -e VERSION -v "$PWD/dist/installer:/in:ro" -v "$out:/out" \
+            fedora:latest bash -euo pipefail -s <<'CONTAINER'
+          dnf install -y -q xorg-x11-server-Xvfb mesa-libGL mesa-libEGL mesa-dri-drivers fontconfig dejavu-sans-fonts glib2 libX11 libX11-xcb dbus-libs libwayland-client libwayland-cursor libwayland-egl gtk3 >/dev/null
+          cp "/in/bFlipper-$VERSION-x86_64.AppImage" /tmp/bFlipper.AppImage
+          chmod +x /tmp/bFlipper.AppImage
+          cd /tmp
+          code=0
+          XDG_CURRENT_DESKTOP=GNOME BFLIPPER_SELFTEST_PLATFORM=xcb xvfb-run -a ./bFlipper.AppImage \
+            --appimage-extract-and-run --self-test=/out/report.json >/out/output.txt 2>&1 || code=$?
+          cat /out/output.txt
+          if [ "$code" -ne 0 ]; then
+            cat /out/report.json || true
+            echo "::error::the self-test on a current distribution ended with exit code $code"
+            exit 1
+          fi
+          if grep -Ei "not found|undefined symbol|symbol lookup error|fontconfig error" /out/output.txt; then
+            echo "::error::the AppImage does not fit the libraries of a current distribution"
+            exit 1
+          fi
+          ./bFlipper.AppImage --appimage-extract >/dev/null
+          libraries=/tmp/squashfs-root/usr/bin/_internal
+          theme=$(find "$libraries" -path "*/plugins/platformthemes/libqgtk3.so" -print -quit)
+          [ -n "$theme" ] || { echo "::error::the AppImage has no libqgtk3.so"; exit 1; }
+          for library in /usr/lib64/libEGL_mesa.so.0 /usr/lib64/libGLX_mesa.so.0 /usr/lib64/libgtk-3.so.0 "$theme"; do
+            [ -e "$library" ] || { echo "::error::$library is not installed"; exit 1; }
+            LD_LIBRARY_PATH="$libraries" ldd -r "$library" >/out/ldd.txt 2>&1 || true
+            if grep -E "not found|undefined symbol" /out/ldd.txt; then
+              echo "::error::$library does not load next to the libraries the AppImage carries"
+              exit 1
+            fi
+          done
+          CONTAINER
+          python packaging/smoke_test.py report "$out/report.json" --version "$VERSION" --kind appimage \
+            --theme-plugin libqgtk3.so
+
+      # --- macOS: a drag-to-Applications disk image ------------------------
+      # Only a public repository has macOS rows, see the version job.
+      - name: Build the disk image
+        if: startsWith(matrix.target, 'macos')
+        run: |
+          arch=$([ "${{ matrix.target }}" = "macos-arm64" ] && echo arm64 || echo x86_64)
+          packaging/macos/build-dmg.sh "$VERSION" "$arch"
+          mkdir -p dist/installer
+          mv dist/*.dmg dist/installer/
+
+      # build-dmg.sh signed the bundle; a signature that breaks it shows here.
+      - name: Start the signed bundle
+        if: startsWith(matrix.target, 'macos')
+        timeout-minutes: 10
+        run: |
+          python packaging/smoke_test.py bundle "${{ matrix.program }}" \
+            --version "$VERSION" --kind "${{ matrix.kind }}"
+
+      # The files of a run only go to the publish job, or to whoever tries a run started by
+      # hand. Without a limit they stay for 90 days and count against the artifact storage of
+      # the repository.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bflipper-${{ matrix.target }}
+          path: dist/installer/*
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: [version, test, build]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      PRIVATE: ${{ needs.version.outputs.private }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      # Shipped copies find their download by these exact names. All five are required,
+      # except from a private repository, where the version job left the macOS builds out.
+      - name: Check the file names
+        working-directory: artifacts
+        shell: bash
+        run: |
+          names=(windows-setup.exe windows-portable.zip x86_64.AppImage)
+          if [ "$PRIVATE" != "true" ]; then
+            names+=(macos-arm64.dmg macos-x86_64.dmg)
+          fi
+          for name in "${names[@]}"; do
+            [ -s "bFlipper-$VERSION-$name" ] || { echo "::error::bFlipper-$VERSION-$name is missing"; exit 1; }
+          done
+          [ "$(ls | wc -l)" -eq "${#names[@]}" ] || { echo "::error::unexpected files: $(ls)"; exit 1; }
+
+      # One line for each of the files checked above.
+      - name: Checksums
+        working-directory: artifacts
+        run: |
+          sha256sum * >"$RUNNER_TEMP/SHA256SUMS.txt"
+          [ "$(wc -l <"$RUNNER_TEMP/SHA256SUMS.txt")" -eq "$(ls | wc -l)" ]
+          mv "$RUNNER_TEMP/SHA256SUMS.txt" SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_AS_PRERELEASE: ${{ vars.RELEASE_AS_PRERELEASE }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            # The release exists already, for example because it was created on
+            # the GitHub page, which also creates the tag that starts this run.
+            # Add the files to it and leave its text alone. A file that is
+            # already there stays: published files are never replaced, because
+            # copies of bFlipper may have downloaded and checked them.
+            present=$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name')
+            for file in artifacts/*; do
+              if grep -qxF "$(basename "$file")" <<<"$present"; then
+                echo "::error::release $GITHUB_REF_NAME already has $(basename "$file")"
+                exit 1
+              fi
+            done
+            gh release upload "$GITHUB_REF_NAME" artifacts/*
+          else
+            notes=(--generate-notes)
+            if [ -f "docs/releases/$VERSION.md" ]; then
+              notes=(--notes-file "docs/releases/$VERSION.md")
+            fi
+            kind=()
+            if [ "$RELEASE_AS_PRERELEASE" = "true" ]; then
+              kind=(--prerelease)
+            fi
+            gh release create "$GITHUB_REF_NAME" artifacts/* --verify-tag \
+              --title "bFlipper $VERSION" "${notes[@]}" "${kind[@]}"
+          fi

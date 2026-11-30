@@ -1,0 +1,182 @@
+bFlipper
+Copyright (c) 2026 Cir0cuit
+Licensed under the MIT License (see LICENSE).
+
+This product ports behaviour and assets from, and includes, third-party
+material. The release files contain further software, listed at the end.
+
+Flipper Android App
+  https://github.com/flipperdevices/Flipper-Android-App (revision 87e5a8e)
+  Copyright (c) 2020 Flipper Zero
+  MIT License
+
+  Ported (behaviour and logic; each module names the Android files it ports):
+  - the connection status logic, device and screen behaviour, and the device
+    pictures in src/bflipper/resources/mockup/ (converted from the Android
+    vector drawables in components/core/ui/flippermockup to SVG);
+  - key files, archive and sync: components/keyparser, bridge/synchronization,
+    archive, keyscreen, keyedit, keyemulate, bridge/connection/feature/emulate,
+    nfceditor, share/uploader, share/receive and the deep link parsing and
+    routing (components/deeplink, rootscreen); the Archive pictures and icons in
+    src/bflipper/resources/keys/ (converted from the Android vector drawables of
+    core/ui/res, core/ui/dialog, bridge/synchronization/ui, keyscreen, keyemulate,
+    nfceditor and share/receive to SVG);
+  - Device: info, full info, firmware updater and region provisioning
+    (components/updater, info), remote control and screenshots
+    (screenstreaming), file manager (components/filemngr); the Device pictures
+    and icons in src/bflipper/resources/device/ (converted from the Android
+    vector drawables of connection, core/ui/res, firstpair, info, screenstreaming
+    and updater to SVG);
+  - Apps: catalog, category, search, app details, screenshot preview,
+    installed tab, installation, report and hide (components/faphub); the Apps
+    pictures in src/bflipper/resources/apps/ (converted from the Android vector
+    drawables of faphub/errors, fapscreen, report, installedtab,
+    uninstallbutton, core/ui/res and core/ui/dialog to SVG, and
+    faphub/report's pic_github_instruction.png);
+  - Tools: components/toolstab, components/nfc/mfkey32 (screen and texts),
+    components/infrared/utils and components/remote-controls/{categories,
+    brands,setup,grid/remote,core-ui,core-model}; the Tools pictures in
+    src/bflipper/resources/tools/ and the remote button icons in
+    src/bflipper/resources/ir/ (converted from the Android vector drawables
+    of toolstab, nfc/mfkey32, remote-controls and core/ui/res to SVG);
+  - Settings: the Options screen, the stress test, the changelog formatter,
+    the GitHub self-updater and SemVer (components/settings,
+    components/selfupdater, components/core/data); the file manager and
+    "no updates" pictures in src/bflipper/resources/files/ and the github,
+    bug and forum icons in src/bflipper/resources/icons/ (converted from the
+    Android vector drawables of filemngr/ui-components and settings/impl to
+    SVG).
+
+  Full license text:
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+
+Flipper Zero protobuf definitions (src/bflipper/flipper/proto/*.proto)
+  https://github.com/flipperdevices/flipperzero-protobuf
+  release 0.25 (upstream commit 1c84fa48919cbb71d1cc65236fc0ee36740e24c6)
+  Copyright (c) Flipper Devices Inc.
+
+  The .proto files are included unmodified. The *_pb2.py modules next to them
+  were generated from those files with the protocol buffer compiler and are not
+  edited by hand.
+  License: the upstream repository at this version ships no LICENSE file. The
+  files are redistributed here as interface definitions, needed to interoperate
+  with the Flipper Zero firmware, which Flipper Devices publishes under GPL-3.0.
+  They are not relicensed under MIT. If you redistribute bFlipper, check the
+  upstream repository for its current licensing terms.
+
+Glyph data of the font HaxrCorp 4089 (src/bflipper/flipper/screen.py,
+src/bflipper/flipper/testing/fake_flipper.py)
+  u8g2_font_haxrcorp4089_tr in lib/u8g2/u8g2_fonts.c of
+  https://github.com/flipperdevices/flipperzero-firmware (the u8g2 library's
+  conversion of https://fontstruct.com/fontstructions/show/192981)
+  Copyright (c) sahwar
+  Creative Commons Attribution-ShareAlike 3.0
+  (https://creativecommons.org/licenses/by-sa/3.0/)
+
+  The glyph data is not relicensed under MIT. The device layer compares it with
+  the Flipper's screen to recognise the Bluetooth pairing code and the reason on
+  the crash screen; the simulated Flipper used by the tests draws the pairing
+  code with it.
+
+qFlipper
+  https://github.com/flipperdevices/qFlipper
+  Copyright (c) Flipper Devices Inc.
+  GPL-3.0
+
+  Used as a reference for the serial and RPC protocol; the descriptions of the
+  RPC status codes in src/bflipper/flipper/errors.py follow its wording. No
+  qFlipper source code is included.
+
+bleak pull request #1990 ("Add BLE pairing agent (Windows + Linux)")
+  https://github.com/hbldh/bleak/pull/1990
+  MIT License
+
+  The Bluetooth pairing in src/bflipper/flipper/ble_pair.py follows the
+  approach of this pull request.
+
+Software inside the release files
+
+  The release files (the Windows installer and ZIP file, the Linux AppImage
+  and the macOS disk images) contain bFlipper together with the software
+  listed here. Each part keeps its own licence; none of it is relicensed under
+  MIT. The licence texts are in the folder "licenses" among the program
+  files of a release; Settings, About, Licences in bFlipper shows where that
+  folder is. The paths below are inside that folder. The file build_info.json
+  next to it names the versions.
+
+  A copy of bFlipper that is run from source contains none of this: Python
+  and the packages are installed separately, each with its own licence.
+
+  Python
+    https://www.python.org/
+    Copyright (c) Python Software Foundation
+    Python Software Foundation License Version 2 (Python/LICENSE.txt)
+
+  Qt and Qt for Python (PySide6, Shiboken6)
+    https://www.qt.io/ and https://doc.qt.io/qtforpython-6/
+    Copyright (c) The Qt Company Ltd. and other contributors
+    Used under the GNU Lesser General Public License version 3
+    (LGPL-3.0-only), one of the licences these libraries are offered under.
+    LGPL-3.0.txt is that licence; it builds on the GNU General Public License
+    version 3 in GPL-3.0.txt.
+
+    bFlipper uses these libraries unchanged, through their public interfaces.
+    They are separate files among the program files (the files and folders
+    named Qt6, PySide6, pyside6 and shiboken6), so they can be replaced by
+    other builds with the same interfaces.
+    Source code: https://download.qt.io/official_releases/QtForPython/pyside6/
+    (the folder PySide6-<version>-src) and
+    https://download.qt.io/official_releases/qt/
+    The Qt libraries contain code of other projects under further licences,
+    listed at https://doc.qt.io/qt-6/licenses-used-in-qt.html. On Linux the
+    Qt files include the ICU libraries (Unicode licence, ICU.txt). On Windows
+    they come with the Microsoft Visual C++ runtime libraries.
+
+  Python packages, each with its licence text in the folder of its name unless
+  a file is given:
+    bleak                         MIT
+    dbus-fast (Linux)             MIT
+    winrt-runtime and the winrt-Windows packages (Windows)
+                                  MIT
+    pyobjc-core and the pyobjc-framework packages (macOS)
+                                  MIT (pyobjc.txt for those without a text)
+    httpx, httpcore, idna         BSD-3-Clause
+    anyio, h11                    MIT
+    certifi                       MPL-2.0 (the certificate list of Mozilla)
+    cryptography                  Apache-2.0 or BSD-3-Clause; it contains
+                                  OpenSSL (Apache-2.0)
+    cffi                          MIT-0
+    pycparser                     BSD-3-Clause
+    Pillow                        MIT-CMU; its licence file also holds the
+                                  licences of the image libraries inside it
+    platformdirs                  MIT
+    protobuf                      BSD-3-Clause
+    pyserial                      BSD-3-Clause (pyserial.txt)
+    typing_extensions             PSF-2.0
+
+  Libraries copied from Ubuntu 22.04 (Linux AppImage only)
+    Small X11 libraries that Qt needs (xcb-util and its relatives,
+    libxkbcommon, libXau, libXdmcp with libbsd and libmd), MIT Kerberos with
+    libcom_err and keyutils, OpenSSL, Brotli and Zstandard. The copyright
+    file of each Ubuntu package they come from is in system/<package>/, and
+    the licence texts those files refer to are in system/common-licenses/.
+
+Flipper Zero is a trademark of Flipper Devices Inc. This project is not
+affiliated with or endorsed by Flipper Devices Inc.

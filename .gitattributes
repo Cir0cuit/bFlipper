@@ -1,0 +1,13 @@
+# A CRLF shebang makes a shell script unrunnable on Linux and macOS ("bad interpreter"), and the
+# Inno Setup script is a Windows file. Fix the line ends per file type, so the system a checkout
+# is made on cannot change them.
+* text=auto eol=lf
+
+*.iss  text eol=crlf
+*.ps1  text eol=crlf
+*.bat  text eol=crlf
+*.cmd  text eol=crlf
+
+*.png  binary
+*.ico  binary
+*.icns binary

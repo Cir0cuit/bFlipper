@@ -1,0 +1,20 @@
+# uv, the tool that installs the exact package versions of uv.lock. The workflows install it with
+#
+#     python -m pip install --require-hashes -r packaging/requirements-uv.txt
+#
+# so pip refuses any file whose SHA-256 is not listed here. The hashes are those of the uv wheels
+# on PyPI (https://pypi.org/project/uv/0.13.7/#files) for the systems the workflows run on, in
+# this order:
+#
+#     uv-0.13.7-py3-none-win_amd64.whl                                      Windows x64
+#     uv-0.13.7-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl     Linux x86_64
+#     uv-0.13.7-py3-none-macosx_11_0_arm64.whl                              macOS arm64
+#     uv-0.13.7-py3-none-macosx_10_12_x86_64.whl                            macOS x86_64
+#
+# To change the uv version, replace the version and all four hashes, and keep "required-version"
+# in pyproject.toml at or below it. No comment may stand between the lines of the requirement.
+uv==0.13.7 \
+    --hash=sha256:2835e2ab397d0db86323b9975dce75ecd76aa9cfa0d6a2aea84734aae7f8c9b3 \
+    --hash=sha256:2c9bdc4a872b60a93c5f26c0791089ea11585a4f9d3b3c017d78eb8487505e25 \
+    --hash=sha256:f91a229093163eefca89ea1b220a221d64c3beade05d03519a6584d1797a5a5f \
+    --hash=sha256:fd04bf01ba5f2829f4f94ca8f0c24a743f21e73d75045613ed6fc2fd66fc7bda
