@@ -11,7 +11,7 @@ description = "Desktop companion app for the Flipper Zero over USB and Bluetooth
 readme = "README.md"
 # Keep equal to MIN_PYTHON and MAX_PYTHON in src/bflipper/_preflight.py (tests/test_project_meta.py).
 requires-python = ">=3.11,<3.14"
-license = "MIT"
+license = "GPL-3.0-only"
 license-files = ["LICENSE", "NOTICE"]
 dependencies = [
   "PySide6>=6.10",

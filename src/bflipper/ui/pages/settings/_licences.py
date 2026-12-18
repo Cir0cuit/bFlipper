@@ -23,7 +23,7 @@ LICENCES_FOLDER = "licenses"
 LICENCES_MARKDOWN = """\
 ## bFlipper
 
-Copyright (c) 2026 Cir0cuit. MIT License.
+Copyright (c) 2026 Cir0cuit. GNU General Public License version 3 (GPL-3.0-only).
 
 ## Flipper Android App
 
@@ -42,9 +42,9 @@ GNU Affero General Public License v3.0 (AGPL-3.0).
 
 The protocol definitions bFlipper uses to talk to the Flipper come from
 [flipperzero-protobuf](https://github.com/flipperdevices/flipperzero-protobuf), Copyright (c)
-Flipper Devices Inc. The glyph data used to read the pairing code and the crash reason from the
-Flipper's screen comes from the font HaxrCorp 4089, Copyright (c) sahwar, licensed under Creative
-Commons Attribution-ShareAlike 3.0.
+Flipper Devices Inc., GPL-3.0 as part of the Flipper Zero firmware. The glyph data used to read
+the pairing code and the crash reason from the Flipper's screen comes from the font HaxrCorp 4089,
+Copyright (c) sahwar, licensed under Creative Commons Attribution-ShareAlike 3.0.
 
 ## Libraries
 

@@ -1,6 +1,7 @@
 bFlipper
 Copyright (c) 2026 Cir0cuit
-Licensed under the MIT License (see LICENSE).
+Licensed under the GNU General Public License version 3 only (GPL-3.0-only,
+see LICENSE).
 
 This product ports behaviour and assets from, and includes, third-party
 material. The release files contain further software, listed at the end.
@@ -75,11 +76,9 @@ Flipper Zero protobuf definitions (src/bflipper/flipper/proto/*.proto)
   The .proto files are included unmodified. The *_pb2.py modules next to them
   were generated from those files with the protocol buffer compiler and are not
   edited by hand.
-  License: the upstream repository at this version ships no LICENSE file. The
-  files are redistributed here as interface definitions, needed to interoperate
-  with the Flipper Zero firmware, which Flipper Devices publishes under GPL-3.0.
-  They are not relicensed under MIT. If you redistribute bFlipper, check the
-  upstream repository for its current licensing terms.
+  License: GPL-3.0, as part of the Flipper Zero firmware
+  (https://github.com/flipperdevices/flipperzero-firmware), which includes this
+  repository and which Flipper Devices publishes under GPL-3.0.
 
 Glyph data of the font HaxrCorp 4089 (src/bflipper/flipper/screen.py,
 src/bflipper/flipper/testing/fake_flipper.py)
@@ -90,10 +89,10 @@ src/bflipper/flipper/testing/fake_flipper.py)
   Creative Commons Attribution-ShareAlike 3.0
   (https://creativecommons.org/licenses/by-sa/3.0/)
 
-  The glyph data is not relicensed under MIT. The device layer compares it with
-  the Flipper's screen to recognise the Bluetooth pairing code and the reason on
-  the crash screen; the simulated Flipper used by the tests draws the pairing
-  code with it.
+  The glyph data is not relicensed under GPL-3.0. The device layer compares it
+  with the Flipper's screen to recognise the Bluetooth pairing code and the
+  reason on the crash screen; the simulated Flipper used by the tests draws the
+  pairing code with it.
 
 qFlipper
   https://github.com/flipperdevices/qFlipper
@@ -116,7 +115,7 @@ Software inside the release files
   The release files (the Windows installer and ZIP file, the Linux AppImage
   and the macOS disk images) contain bFlipper together with the software
   listed here. Each part keeps its own licence; none of it is relicensed under
-  MIT. The licence texts are in the folder "licenses" among the program
+  GPL-3.0. The licence texts are in the folder "licenses" among the program
   files of a release; Settings, About, Licences in bFlipper shows where that
   folder is. The paths below are inside that folder. The file build_info.json
   next to it names the versions.

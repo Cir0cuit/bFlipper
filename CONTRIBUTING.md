@@ -97,8 +97,8 @@ picture at the top of the README, from `archive.png`, `apps.png` and the app ico
   texts (`packaging/third_party.py`). For a new package, or a new version that drops its
   licence file, `test_every_bundled_package_has_a_licence_text` fails: put the text under
   `packaging/licenses`, name it in `WITHOUT_OWN_TEXT`, and add the package to `NOTICE` and,
-  when users should see it, to the Licences dialog. Do not add a package under the GPL or
-  another licence that does not allow shipping it inside an MIT-licensed program.
+  when users should see it, to the Licences dialog. Do not add a package under a licence that
+  does not allow shipping it inside a GPL-3.0-only program.
 - The tools the workflows download are pinned by SHA-256: uv in
   `packaging/requirements-uv.txt`, appimagetool and the AppImage runtime in
   `.github/workflows/release.yml`. When such a check fails because the file changed upstream,

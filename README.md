@@ -4,7 +4,7 @@
 
 [![Latest release](https://img.shields.io/github/v/release/Cir0cuit/bFlipper)](https://github.com/Cir0cuit/bFlipper/releases)
 [![CI](https://github.com/Cir0cuit/bFlipper/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/Cir0cuit/bFlipper/actions/workflows/ci.yml?query=branch%3Adev)
-[![Licence: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![Licence: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
 [![Platforms: Windows | Linux](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux-blue)](#install)
 
 Desktop companion app for the Flipper Zero on Windows and Linux, over USB and Bluetooth.
@@ -405,11 +405,13 @@ and releases.
 
 ## License
 
-MIT, see [LICENSE](LICENSE). Parts are ported from the MIT-licensed Flipper Android App, see
-[NOTICE](NOTICE). The Flipper Zero protocol definitions (flipperzero-protobuf, Flipper Devices
-Inc.) and the glyph data of the font HaxrCorp 4089 (CC BY-SA 3.0) that bFlipper includes keep
-their own terms, see [NOTICE](NOTICE). The infrared remote data that bFlipper downloads at
-runtime is partly licensed under the AGPL-3.0 (Mi Remote database); bFlipper does not include it.
+Copyright (c) 2026 Cir0cuit. GPL-3.0-only, see [LICENSE](LICENSE). bFlipper includes the
+Flipper Zero protocol definitions (flipperzero-protobuf, Flipper Devices Inc.), which are
+GPL-3.0 as part of the Flipper Zero firmware. Parts are ported from the MIT-licensed Flipper
+Android App, see [NOTICE](NOTICE). The glyph data of the font HaxrCorp 4089 (CC BY-SA 3.0)
+that bFlipper includes keeps its own terms, see [NOTICE](NOTICE). The infrared remote data that
+bFlipper downloads at runtime is partly licensed under the AGPL-3.0 (Mi Remote database);
+bFlipper does not include it.
 
 The release files also contain Python, Qt and PySide6 (LGPL-3.0) and the other libraries
 bFlipper uses, each under its own licence. [NOTICE](NOTICE) lists them, and every release
