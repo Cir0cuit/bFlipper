@@ -6,6 +6,8 @@
 [![Licence: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
 [![Platforms: Windows | Linux](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux-blue)](#install)
 
+Project page: https://cir0cuit.dev/bflipper
+
 Desktop companion app for the Flipper Zero on Windows and Linux, over USB and Bluetooth.
 It brings the features of the official Flipper Android app to the desktop, written in Python
 with PySide6. The macOS builds are untested.
