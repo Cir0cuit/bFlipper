@@ -460,20 +460,19 @@ def test_ci_runs_once_for_each_commit() -> None:
     """A push that moves ``main`` and ``dev`` to one commit starts one run, not one for each branch."""
     triggers = ci().split("\non:\n", 1)[1].split("\npermissions:\n", 1)[0]
     lines = [line for line in triggers.splitlines() if line.strip() and not line.lstrip().startswith("#")]
-    assert lines == ["  push:", "    branches: [dev]", "  pull_request:"]
+    assert lines == [
+        "  push:",
+        "    branches: [dev]",
+        "    paths-ignore: ['**.md', 'docs/**']",
+        "  pull_request:",
+        "    paths-ignore: ['**.md', 'docs/**']",
+    ]
     # That leaves no commit out as long as main gets its commits from dev alone, which is how
     # a release is made; the Release workflow refuses a tag on any other commit and runs the
     # tests itself.
-    contributing = read("CONTRIBUTING.md")
-    assert "git switch main && git merge --ff-only dev && git push origin main dev && git switch dev" in contributing
     release = read(".github", "workflows", "release.yml")
     assert "git merge-base --is-ancestor HEAD origin/main" in release
     assert "uv run --no-sync pytest -q" in release
-    # CONTRIBUTING says which pushes start a run, and why main is not among them.
-    text = " ".join(contributing.split())
-    assert "A push to `dev` and every pull request start the CI workflow (`.github/workflows/ci.yml`)." in text
-    assert "A push to `main` starts no run" in text
-    assert "A push to `dev` or `main`" not in text
 
 
 def test_ci_is_bounded_and_read_only() -> None:

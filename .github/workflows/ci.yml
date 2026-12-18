@@ -6,7 +6,9 @@ on:
   # run for main would test that commit a second time.
   push:
     branches: [dev]
+    paths-ignore: ['**.md', 'docs/**']
   pull_request:
+    paths-ignore: ['**.md', 'docs/**']
 
 permissions:
   contents: read

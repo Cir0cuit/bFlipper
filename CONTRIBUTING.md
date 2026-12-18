@@ -38,7 +38,7 @@ radio, Bluetooth or the network. They run on Qt's "offscreen" platform and open 
 whatever `QT_QPA_PLATFORM` is set to in your shell.
 
 Work on the `dev` branch. A push to `dev` and every pull request start the CI workflow
-(`.github/workflows/ci.yml`). A push to `main` starts no run: `main` only moves forward to a
+(`.github/workflows/ci.yml`), unless they change only documentation. A push to `main` starts no run: `main` only moves forward to a
 commit that `dev` already has ("Releasing", step 5), and a second run would test that commit
 again. The workflow has these jobs:
 
