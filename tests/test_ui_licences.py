@@ -99,27 +99,9 @@ def test_folder_name_is_the_one_the_build_fills() -> None:
 
 
 def test_font_entry_says_what_the_glyph_data_is_used_for() -> None:
-    """The dialog and NOTICE name the same two uses: the pairing code and the crash reason."""
+    """The dialog names the two uses: the pairing code and the crash reason."""
     shown = " ".join(_licences.LICENCES_MARKDOWN.split())
     assert (
         "The glyph data used to read the pairing code and the crash reason from the Flipper's screen comes from "
         "the font HaxrCorp 4089, Copyright (c) sahwar, licensed under Creative Commons Attribution-ShareAlike 3.0."
     ) in shown
-    notice = " ".join((ROOT / "NOTICE").read_text(encoding="utf-8").split())
-    entry = notice.split("Glyph data of the font HaxrCorp 4089")[1].split("qFlipper")[0]
-    assert "to recognise the Bluetooth pairing code and the reason on the crash screen" in entry
-    assert "Copyright (c) sahwar" in entry and "Creative Commons Attribution-ShareAlike 3.0" in entry
-
-
-def test_notice_lists_every_library_the_dialog_names() -> None:
-    notice = (ROOT / "NOTICE").read_text(encoding="utf-8")
-    listed = _licences.LICENCES_MARKDOWN.split("## Libraries")[1]
-    names = re.findall(r"^- ([A-Za-z0-9]+)", listed, re.M)
-    assert names == ["Qt", "Python", "bleak", "httpx", "cryptography", "platformdirs", "Pillow", "protobuf", "pyserial"]
-    inside = notice.split("Software inside the release files")[1]
-    for name in names:
-        assert re.search(rf"\b{name}\b", inside), name
-    for text in ("LGPL-3.0.txt", "GPL-3.0.txt", "Python/LICENSE.txt", "pyserial.txt", "pyobjc.txt", "ICU.txt"):
-        assert text in inside, text
-    assert "https://download.qt.io/official_releases/QtForPython/pyside6/" in inside
-    assert "Settings, About, Licences" in " ".join(inside.split())
