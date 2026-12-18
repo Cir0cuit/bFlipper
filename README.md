@@ -3,7 +3,6 @@
 ![bFlipper, a desktop companion app for the Flipper Zero](docs/hero.png)
 
 [![Latest release](https://img.shields.io/github/v/release/Cir0cuit/bFlipper)](https://github.com/Cir0cuit/bFlipper/releases)
-[![CI](https://github.com/Cir0cuit/bFlipper/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/Cir0cuit/bFlipper/actions/workflows/ci.yml?query=branch%3Adev)
 [![Licence: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
 [![Platforms: Windows | Linux](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux-blue)](#install)
 
