@@ -5,6 +5,7 @@
 [![Latest release](https://img.shields.io/github/v/release/Cir0cuit/bFlipper)](https://github.com/Cir0cuit/bFlipper/releases)
 [![Licence: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
 [![Platforms: Windows | Linux](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux-blue)](#install)
+[![Build status](https://img.shields.io/github/actions/workflow/status/Cir0cuit/bFlipper/ci.yml?branch=dev&event=push&label=build&logo=github&logoColor=white)](https://github.com/Cir0cuit/bFlipper/actions/workflows/ci.yml)
 
 Project page: https://cir0cuit.dev/bflipper
 
