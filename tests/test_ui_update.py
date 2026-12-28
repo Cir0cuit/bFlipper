@@ -1239,6 +1239,26 @@ def test_a_finished_update_without_notes_has_no_action(make: Make, notices: Noti
     assert [(item.text, item.action_text) for item in notices.items] == [("bFlipper was updated to 0.2.0.", "")]
 
 
+@pytest.mark.parametrize(
+    ("kind", "name", "more"),
+    [
+        (K.APPIMAGE, "bFlipper-0.1.1-x86_64.AppImage", " The file is still named bFlipper-0.1.1-x86_64.AppImage."),
+        (K.APPIMAGE, "bFlipper-0.2.0-x86_64.AppImage", ""),
+        (K.APPIMAGE, "bFlipper.AppImage", ""),
+        (K.WINDOWS_INSTALLER, "bFlipper-0.1.1.exe", ""),
+    ],
+)
+def test_an_appimage_that_names_the_old_version_is_mentioned(
+    make: Make, notices: Notices, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, kind: K, name: str, more: str
+) -> None:
+    controller = make(GitHub(version="0.2.0"), current="0.2.0")
+    monkeypatch.setattr(runtime, "install_kind", lambda: kind)
+    monkeypatch.setattr(runtime, "executable", lambda: tmp_path / name)
+    installing(controller, "0.2.0")
+    controller.start()
+    assert notices.texts == [f"bFlipper was updated to 0.2.0.{more}"]
+
+
 def test_an_update_that_did_not_happen_is_reported(make: Make, opened: list[str], notices: Notices) -> None:
     controller = make(GitHub(version="0.1.0"))
     installing(controller, "0.2.0")

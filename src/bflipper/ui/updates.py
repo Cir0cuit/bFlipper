@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -74,6 +75,7 @@ _CLEANUP_DELAY_MS = 10_000
 FAILED_NOTICE_MS = 60_000
 
 _BUSY_SWAP = "Installing an update"
+_VERSION_IN_NAME = re.compile(r"\d+\.\d+\.\d+")
 
 
 def _no_notice(*_args: Any, **_kwargs: Any) -> None:
@@ -90,6 +92,16 @@ def _page_address(url: object) -> str:
 def _same_version(first: str, second: str) -> bool:
     one, two = parse_version(first), parse_version(second)
     return first == second if one is None or two is None else one == two
+
+
+def _kept_name(record: dict[str, Any], current: str) -> str:
+    """The name of an AppImage that was updated in place and still names another version, or ``""``."""
+    executable = record.get("executable")
+    if record.get("kind") != InstallKind.APPIMAGE.value or not isinstance(executable, str):
+        return ""
+    name = Path(executable).name
+    named = _VERSION_IN_NAME.search(name)
+    return name if named and not _same_version(named.group(), current) else ""
 
 
 class UpdateController(QObject):
@@ -542,12 +554,13 @@ class UpdateController(QObject):
         if _same_version(target, current):
             notes = record.get("notes")
             text = meaningful_notes(notes) if isinstance(notes, str) else ""
+            message = f"bFlipper was updated to {current}."
+            if name := _kept_name(record, current):
+                message += f" The file is still named {name}."
             if text:
-                self._notify(
-                    f"bFlipper was updated to {current}.", "What's new", lambda: self._show_notes(current, text)
-                )
+                self._notify(message, "What's new", lambda: self._show_notes(current, text))
             else:
-                self._notify(f"bFlipper was updated to {current}.")
+                self._notify(message)
             return ""
         message = f"bFlipper {target} was not installed. This is still bFlipper {current}."
         kept = record.get("file")
