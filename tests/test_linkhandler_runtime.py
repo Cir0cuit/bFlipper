@@ -1,5 +1,5 @@
 """Link registration with the release build in mind: the command the system starts, quoting in
-the desktop entry, the icon, repairing and removing a registration, and the Mfkey32 helper start.
+the desktop entry, the icon, and repairing and removing a registration.
 
 Nothing is registered for real: the data and settings folders are private to each test, the
 desktop database tools are replaced, and Windows is a registry in memory.
@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import os
 import shutil
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -17,7 +16,7 @@ from typing import Any
 import pytest
 
 from bflipper import resources
-from bflipper.core import linkhandler, mfkey32, runtime
+from bflipper.core import linkhandler, runtime
 
 PYTHON = sys.executable  # the real interpreter; some tests replace sys.executable
 REAL_RUN, REAL_NOTIFY = linkhandler._run, linkhandler._notify_shell  # replaced in every test
@@ -486,24 +485,3 @@ def test_register_is_not_supported_everywhere(monkeypatch: pytest.MonkeyPatch) -
     assert linkhandler.repair() is False and linkhandler.unregister_this_copy() is False
     with pytest.raises(linkhandler.LinkHandlerError, match="not supported"):
         linkhandler.register()
-
-
-# ---------------------------------------------------------------------------------------------- Mfkey32
-
-
-def test_mfkey32_helper_starts_through_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    started: list[tuple[list[str], dict[str, Any]]] = []
-    real = runtime.popen
-
-    def popen(argv: list[str], **kwargs: Any) -> subprocess.Popen[Any]:
-        started.append((list(argv), kwargs))
-        return real(argv, **kwargs)
-
-    monkeypatch.setattr(runtime, "popen", popen)
-    out = mfkey32._run([PYTHON, "-c", "print('recovered')"], str(tmp_path), 60, None)
-    assert out.strip() == "recovered"
-    argv, kwargs = started[0]
-    assert argv == [PYTHON, "-c", "print('recovered')"]
-    assert kwargs["cwd"] == str(tmp_path) and kwargs["stdin"] == subprocess.DEVNULL
-    assert kwargs["stdout"] == kwargs["stderr"] == subprocess.PIPE
-    assert "env" not in kwargs  # runtime.popen fills in the system's environment

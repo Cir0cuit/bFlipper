@@ -10,6 +10,8 @@ What travels over the socket:
 - ``["--quit"]`` asks the running bFlipper to quit (``bFlipper --quit``, which the Windows
   installer runs before it replaces the program). The answer is one line, ``ok`` or
   ``busy:<reason>``; after ``ok`` the running bFlipper quits.
+- ``["--flipper"]`` asks which Flipper the running bFlipper uses; :mod:`bflipper.core.running_window`
+  has the answer and the side that asks (the command line, which does without Qt).
 - In any other message the items that start with ``--`` are dropped and the rest are links
   and files to open. The answer is the line ``taken``; the sender counts the message as
   handed over only when it has read that line. (Whether a write reached the other side
@@ -24,7 +26,6 @@ mutex and does not listen yet, instead of reporting that none runs.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import sys
@@ -34,13 +35,14 @@ from collections.abc import Callable
 from PySide6.QtCore import QCoreApplication, QObject, Signal
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
-from bflipper.core import paths, runtime
+from bflipper.core import runtime
+from bflipper.core.running_window import FLIPPER_COMMAND, server_name
 
 __all__ = ["QUIT_COMMAND", "SingleInstance", "quit_running", "server_name"]
 
 logger = logging.getLogger(__name__)
 
-#: The one message that is a command and not a list of links.
+#: The message that asks the running bFlipper to quit.
 QUIT_COMMAND = "--quit"
 
 _TIMEOUT_MS = 1000
@@ -53,12 +55,6 @@ _OK = "ok"
 _TAKEN = "taken"
 _BUSY = "busy:"
 _NOT_READY = "bFlipper is starting"
-
-
-def server_name() -> str:
-    """Socket name of the bFlipper that uses this settings folder."""
-    digest = hashlib.sha256(str(paths.config_dir().resolve()).lower().encode("utf-8")).hexdigest()[:16]
-    return f"bflipper-{digest}"
 
 
 def _connect(name: str) -> QLocalSocket | None:
@@ -111,6 +107,7 @@ class SingleInstance(QObject):
         self.name = name or server_name()
         self._server: QLocalServer | None = None
         self._quit_handler: Callable[[], str] | None = None
+        self._flipper_handler: Callable[[], str] | None = None
 
     def set_quit_handler(self, handler: Callable[[], str]) -> None:
         """Let ``handler`` answer a request to quit.
@@ -119,6 +116,10 @@ class SingleInstance(QObject):
         why it cannot. Without a handler every request is answered as busy.
         """
         self._quit_handler = handler
+
+    def set_flipper_handler(self, handler: Callable[[], str]) -> None:
+        """Let ``handler`` answer which Flipper is in use (``running_window.window_flipper``)."""
+        self._flipper_handler = handler
 
     def send_to_running(self, arguments: list[str]) -> bool:
         """Hand ``arguments`` to a running bFlipper.
@@ -214,8 +215,19 @@ class SingleInstance(QObject):
         items = [str(item) for item in arguments]
         if items == [QUIT_COMMAND]:
             return self._answer_quit()
+        if items == [FLIPPER_COMMAND]:
+            return self._answer_flipper()
         self.received.emit([item for item in items if not item.startswith("--")])
         return _TAKEN
+
+    def _answer_flipper(self) -> str:
+        if self._flipper_handler is None:
+            return "{}"
+        try:
+            return self._flipper_handler()
+        except Exception:
+            logger.exception("could not say which Flipper is in use")
+            return "error"
 
     def _answer_quit(self) -> str:
         handler = self._quit_handler

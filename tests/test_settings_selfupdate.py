@@ -229,6 +229,7 @@ RELEASE_FILES = [
     Asset(SUMS, "sums", 1, None),
     Asset("bFlipper-0.2.0-windows-setup.exe", "setup", 1, None),
     Asset("bFlipper-0.2.0-windows-portable.zip", "zip", 1, None),
+    Asset("bFlipper-0.2.0-aarch64.AppImage", "appimage-arm", 1, None),
     Asset("bFlipper-0.2.0-x86_64.AppImage", "appimage", 1, None),
     Asset("bFlipper-0.2.0-macos-arm64.dmg", "mac-arm", 1, None),
     Asset("bFlipper-0.2.0-macos-x86_64.dmg", "mac-intel", 1, None),
@@ -243,7 +244,8 @@ RELEASE_FILES = [
         (K.APPIMAGE, "x86_64", "appimage"),
         (K.MACOS_APP, "arm64", "mac-arm"),
         (K.MACOS_APP, "x86_64", "mac-intel"),
-        (K.APPIMAGE, "arm64", None),  # no such release file
+        (K.APPIMAGE, "arm64", "appimage-arm"),
+        (K.APPIMAGE, "arm", None),  # no such release file
         (K.WINDOWS_INSTALLER, "arm64", None),
         (K.SOURCE, "x86_64", None),
         (K.FOLDER, "x86_64", None),
@@ -412,6 +414,22 @@ def test_release_without_macos_files_is_no_error_on_a_mac(make: Make, dest: Path
     assert not updater.offerable(found) and updater.check_automatic() is None  # nothing pops up by itself
     with pytest.raises(SelfUpdateError, match=r"^This release has no download for this computer\.$"):
         updater.download(found, dest)
+    assert api.downloads() == [] and list(dest.iterdir()) == []
+
+
+@pytest.mark.parametrize("arch", ["arm64", "x86_64"])
+def test_appimage_is_never_offered_the_file_for_the_other_processor(make: Make, dest: Path, arch: str) -> None:
+    """A release before the ARM64 AppImage, or one that lost a file: said when asked, else nothing pops up."""
+    other = "x86_64" if arch == "arm64" else "aarch64"
+    names = ("windows-setup.exe", f"{other}.AppImage", "macos-arm64.dmg")
+    payload = with_sums(release("v0.2.0", assets=[asset(f"bFlipper-0.2.0-{name}") for name in names]))
+    updater, api = make(latest(payload), kind=K.APPIMAGE, arch=arch)
+    result = updater.check()
+    assert result.status is UpdateStatus.AVAILABLE and result.release is not None
+    assert result.release.asset is None and not updater.offerable(result.release)
+    assert updater.check_automatic() is None
+    with pytest.raises(SelfUpdateError, match=r"^This release has no download for this computer\.$"):
+        updater.download(result.release, dest)
     assert api.downloads() == [] and list(dest.iterdir()) == []
 
 

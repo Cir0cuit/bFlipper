@@ -139,6 +139,7 @@ def _tinted_icon(name: str, color: str) -> str:
 def style_sheet(c: Colors) -> str:
     """The application style sheet for ``c``."""
     check = resources.icon_path("check").as_posix()
+    minus = resources.icon_path("minus").as_posix()
     on_tone = c.accent_text if c.dark else "#FFFFFF"
     chevron = _tinted_icon("chevron_down", c.text_muted)
     arrow = f'QComboBox::down-arrow {{ image: url("{chevron}"); width: 12px; height: 12px; }}' if chevron else ""
@@ -193,13 +194,20 @@ QTabWidget::pane {{ border: 1px solid {c.border}; border-radius: 8px; top: -1px;
 QTabBar::tab {{ padding: 6px 14px; border: none; color: {c.text_muted}; }}
 QTabBar::tab:selected {{ color: {c.text}; border-bottom: 2px solid {c.accent}; }}
 QStatusBar {{ color: {c.text_muted}; }}
-QCheckBox::indicator {{
+QCheckBox::indicator, QTreeView::indicator {{
     width: 14px; height: 14px; border: 1px solid {c.text_muted}; border-radius: 4px; background: {c.surface};
 }}
-QCheckBox::indicator:hover {{ border-color: {c.accent}; }}
-QCheckBox::indicator:checked {{ background: {c.accent}; border-color: {c.accent}; image: url("{check}"); }}
-QCheckBox::indicator:disabled {{ background: {c.surface_alt}; border-color: {c.border}; }}
-QCheckBox::indicator:checked:disabled {{ background: {c.text_muted}; border-color: {c.text_muted}; }}
+QCheckBox::indicator:hover, QTreeView::indicator:hover {{ border-color: {c.accent}; }}
+QCheckBox::indicator:checked, QTreeView::indicator:checked {{
+    background: {c.accent}; border-color: {c.accent}; image: url("{check}");
+}}
+QCheckBox::indicator:indeterminate {{ background: {c.accent}; border-color: {c.accent}; image: url("{minus}"); }}
+QCheckBox::indicator:disabled, QTreeView::indicator:disabled {{
+    background: {c.surface_alt}; border-color: {c.border};
+}}
+QCheckBox::indicator:checked:disabled, QTreeView::indicator:checked:disabled {{
+    background: {c.text_muted}; border-color: {c.text_muted};
+}}
 """
 
 

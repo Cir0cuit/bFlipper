@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from helpers import appimage_head
 
 from bflipper import __version__
 from bflipper.core import paths, runtime, selfapply
@@ -39,7 +40,7 @@ from bflipper.core.selfupdate import TOKEN_ENV, Asset, Downloaded, Release
 from bflipper.core.updatestate import UpdateState
 
 K = InstallKind
-HEADER = b"\x7fELF\x02\x01\x01\x00AI\x02"  # an AppImage of type 2 starts like this
+HEADER = appimage_head()  # an AppImage of type 2 for the processor of this run starts like this
 OLD = HEADER + b" the running version"
 NEW = HEADER + b" the new version " * 2000
 CHANGED = "The downloaded file changed after it was checked. Download it again."
@@ -649,6 +650,43 @@ def test_download_without_the_appimage_magic_takes_the_manual_path(appimage: Pat
     assert result.reveal == paths.downloads_dir() / "bFlipper-0.2.0-x86_64.AppImage"
     assert os.access(result.reveal, os.X_OK)
     assert appimage.read_bytes() == OLD
+
+
+@linux_only
+@pytest.mark.parametrize(("ours", "theirs"), [("x86_64", "arm64"), ("arm64", "x86_64")])
+@pytest.mark.parametrize("replaceable", [True, False])
+def test_appimage_for_another_processor_is_refused(
+    appimage: Path, monkeypatch: pytest.MonkeyPatch, ours: str, theirs: str, replaceable: bool
+) -> None:
+    """Neither started (an emulator could make its self-test pass) nor saved for the user to try."""
+    monkeypatch.setattr(runtime, "build_arch", lambda: ours)
+    appimage.write_bytes(appimage_head(ours) + b" the running version" if replaceable else b"")
+    before = appimage.read_bytes()
+    got = downloaded("bFlipper-0.2.0-aarch64.AppImage", appimage_head(theirs) + b" the new version")
+    with pytest.raises(ApplyError, match=r"^The downloaded file is for another kind of processor\. Nothing was"):
+        apply_update(got, popen=forbidden, run=forbidden)
+    assert appimage.read_bytes() == before and not staging(appimage).exists()
+    assert got.path.is_file() and list(paths.downloads_dir().iterdir()) == []
+
+
+@linux_only
+def test_only_a_program_for_another_known_processor_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    file = tmp_path / "file"
+    assert not selfapply._for_other_processor(file)  # missing
+    monkeypatch.setattr(runtime, "build_arch", lambda: "arm64")
+    for content in (b"", b"#!/bin/sh\necho a script, long enough\n", appimage_head("x86_64")[:19]):
+        file.write_bytes(content)
+        assert not selfapply._for_other_processor(file), content  # no program: the magic check deals with it
+    file.write_bytes(appimage_head("arm64"))
+    assert not selfapply._for_other_processor(file)
+    file.write_bytes(b"\x7fELF\x02\x02\x01" + bytes(11) + b"\x00\xb7")  # the same number, high byte first
+    assert not selfapply._for_other_processor(file)
+    file.write_bytes(appimage_head("arm64")[:18] + b"\x28\x00")  # 32-bit ARM
+    assert selfapply._for_other_processor(file)
+    monkeypatch.setattr(runtime, "build_arch", lambda: "riscv64")  # no release for it, nothing to compare with
+    assert not selfapply._for_other_processor(file)
 
 
 @linux_only

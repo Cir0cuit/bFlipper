@@ -13,7 +13,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, QStandardPaths, Qt, Signal
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtGui import QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -32,6 +32,7 @@ from bflipper.core.qt_bridge import error_text
 from bflipper.core.worker import JobContext
 from bflipper.flipper.device import FlipperDevice
 from bflipper.flipper.errors import FlipperError
+from bflipper.ui import shortcuts
 from bflipper.ui.pages import device_common
 from bflipper.ui.pages._base import AppContext
 from bflipper.ui.pages.device_common import StatusLine
@@ -177,8 +178,10 @@ class FullInfoView(QWidget):
         self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._context_menu)
-        self.tree.setToolTip("Select rows and press Ctrl+C to copy them; right-click for more.")
-        copy = QShortcut(QKeySequence(QKeySequence.StandardKey.Copy), self.tree)
+        self.tree.setToolTip(
+            f"Select rows and press {shortcuts.key_texts('device.copy_info')[0]} to copy them; right-click for more."
+        )
+        copy = QShortcut(shortcuts.first("device.copy_info"), self.tree)
         copy.setContext(Qt.ShortcutContext.WidgetShortcut)
         copy.activated.connect(self.copy_selected)
         self.status = StatusLine(ctx.theme)

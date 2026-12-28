@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+import weakref
 from collections.abc import Iterator
 
 import pytest
@@ -60,6 +61,27 @@ def test_cancel_before_start_skips_the_job(worker: OrderedWorker) -> None:
     with pytest.raises(FlipperCancelled):
         job.wait(5)
     assert ran == []
+
+
+def test_withdraw_takes_back_only_a_job_that_has_not_started(worker: OrderedWorker) -> None:
+    gate, started = threading.Event(), threading.Event()
+    ran: list[bool] = []
+
+    def running(ctx: JobContext) -> bool:
+        started.set()
+        gate.wait(5)
+        return ctx.cancelled
+
+    first = worker.submit(running)
+    second = worker.submit(lambda _ctx: ran.append(True))
+    assert started.wait(5)
+    assert not first.withdraw()  # runs: it is not even asked to stop
+    assert second.withdraw()
+    gate.set()
+    assert first.wait(5) is False
+    with pytest.raises(FlipperCancelled):
+        second.wait(5)
+    assert ran == [] and not first.withdraw()
 
 
 def test_cancel_while_running(worker: OrderedWorker) -> None:
@@ -158,3 +180,21 @@ def test_join_gives_up_at_the_timeout_and_fails_waiting_jobs() -> None:
     with pytest.raises(FlipperCancelled):
         queued.wait(0)
     gate.set()
+
+
+def test_a_finished_job_is_let_go_at_once() -> None:
+    """Not only when the next job comes: it holds its result, and what its functions refer to."""
+
+    class Data:
+        pass
+
+    worker = OrderedWorker()
+    left = threading.Event()
+    seen: list[object] = []
+    data = Data()
+    alive = weakref.ref(data)
+    worker.submit(lambda _ctx, data=data: data, on_left=lambda: (seen.append(alive()), left.set()))
+    del data
+    assert left.wait(10)
+    assert seen == [None]
+    worker.stop()

@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 ProgressFn = Callable[[int, int], None]
-_URGENT, _NORMAL = 0, 1
+_FIRST, _URGENT, _NORMAL = 0, 1, 2
 
 
 class JobContext:
@@ -69,12 +69,16 @@ class Job(Generic[T]):
         on_done: Callable[[T], None] | None,
         on_error: Callable[[BaseException], None] | None,
         on_progress: ProgressFn | None,
+        on_left: Callable[[], None] | None = None,
     ) -> None:
+        self.on_left = on_left
         self._fn = fn
         self._on_done = on_done
         self._on_error = on_error
         self._cancel = threading.Event()
         self._finished = threading.Event()
+        self._start_lock = threading.Lock()
+        self._started = False
         self._result: Any = None
         self._error: BaseException | None = None
         self.context = JobContext(self._cancel, on_progress)
@@ -82,6 +86,18 @@ class Job(Generic[T]):
     def cancel(self) -> None:
         """Ask the job to stop. A job that has not started yet will not run."""
         self._cancel.set()
+
+    def withdraw(self) -> bool:
+        """Take the job back if it has not started; ``True`` when it will not run.
+
+        Unlike :meth:`cancel` this never touches a job that runs. It is for what the user wanted
+        to happen now and no longer waits for, such as an infrared signal behind a long upload.
+        """
+        with self._start_lock:
+            if self._started:
+                return False
+            self._cancel.set()
+            return True
 
     @property
     def done(self) -> bool:
@@ -102,6 +118,8 @@ class Job(Generic[T]):
 
     def run(self) -> None:
         """Run the job on the current thread (the worker calls this)."""
+        with self._start_lock:
+            self._started = True
         try:
             if self._cancel.is_set():
                 raise FlipperCancelled("cancelled")
@@ -115,6 +133,7 @@ class Job(Generic[T]):
             self._notify(self._on_error, self._error)
         elif not isinstance(self._error, FlipperCancelled):
             logger.error("job failed", exc_info=self._error)
+        del self  # the traceback of the error keeps this frame: without this the job would hold itself
 
     @staticmethod
     def _notify(callback: Callable[[Any], None] | None, value: Any) -> None:
@@ -150,18 +169,23 @@ class OrderedWorker:
         on_done: Callable[[T], None] | None = None,
         on_error: Callable[[BaseException], None] | None = None,
         on_progress: ProgressFn | None = None,
+        on_left: Callable[[], None] | None = None,
         urgent: bool = False,
+        first: bool = False,
     ) -> Job[T]:
         """Queue ``fn(context)``. Callbacks run on the worker thread.
 
-        After :meth:`stop` the job fails at once with :class:`FlipperCancelled`.
+        ``on_left()`` comes last, when the worker no longer holds the job, its functions and its
+        result; a job that never reached the worker goes without. ``first`` puts it before every
+        job that waits, the urgent ones too. After :meth:`stop` the job fails at once with
+        :class:`FlipperCancelled`.
         """
-        job: Job[T] = Job(fn, on_done, on_error, on_progress)
+        job: Job[T] = Job(fn, on_done, on_error, on_progress, on_left)
         if self._stopped:
             job.cancel()
             job.run()
             return job
-        self._queue.put((_URGENT if urgent else _NORMAL, next(self._seq), job))
+        self._queue.put((_FIRST if first else _URGENT if urgent else _NORMAL, next(self._seq), job))
         return job
 
     def is_worker_thread(self) -> bool:
@@ -230,3 +254,11 @@ class OrderedWorker:
             finally:
                 with self._current_lock:
                     self._current = None
+            left = job.on_left
+            del job  # it holds its result and what its functions refer to: not until the next job comes
+            if left is not None:
+                try:
+                    left()
+                except Exception:
+                    logger.exception("job callback failed")
+            del left

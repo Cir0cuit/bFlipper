@@ -5,8 +5,8 @@
 #     uv sync --locked --extra build
 #     uv run --no-sync pyinstaller --noconfirm --clean packaging/bflipper.spec
 #
-# Output: dist/bFlipper/ with the bFlipper launcher (bFlipper.exe on Windows), and
-# dist/bFlipper.app on macOS. Build on each target system; PyInstaller does not cross-compile.
+# Output: dist/bFlipper/ with the bFlipper launcher (bFlipper.exe on Windows, and there
+# bflipper-cli.exe for the command line as well), and dist/bFlipper.app on macOS. Build on each target system; PyInstaller does not cross-compile.
 # The release workflow wraps the folder: packaging/windows/bflipper.iss and a portable zip,
 # packaging/linux/build-appimage.sh, packaging/macos/build-dmg.sh.
 #
@@ -157,8 +157,8 @@ excludes = [
 ]
 
 
-def _windows_version_resource():
-    """File properties of bFlipper.exe (Windows Explorer > Properties > Details)."""
+def _windows_version_resource(command_line=False):
+    """File properties of a program (Windows Explorer > Properties > Details)."""
     from PyInstaller.utils.win32.versioninfo import (  # noqa: PLC0415 - Windows only
         FixedFileInfo,
         StringFileInfo,
@@ -169,6 +169,8 @@ def _windows_version_resource():
         VSVersionInfo,
     )
 
+    description = "bFlipper command line" if command_line else "bFlipper"
+    original = ("OriginalFilename", "bflipper-cli.exe") if command_line else ("OriginalFilename", "bFlipper.exe")
     numbers = tuple(int(part) for part in VERSION.split(".")) + (0,)
     return VSVersionInfo(
         ffi=FixedFileInfo(filevers=numbers, prodvers=numbers),
@@ -179,10 +181,10 @@ def _windows_version_resource():
                         "040904B0",
                         [
                             StringStruct("CompanyName", "Cir0cuit"),
-                            StringStruct("FileDescription", "bFlipper"),
+                            StringStruct("FileDescription", description),
                             StringStruct("FileVersion", VERSION),
                             StringStruct("InternalName", "bFlipper"),
-                            StringStruct("OriginalFilename", "bFlipper.exe"),
+                            StringStruct(*original),
                             StringStruct("ProductName", "bFlipper"),
                             StringStruct("ProductVersion", VERSION),
                         ],
@@ -233,8 +235,27 @@ exe = EXE(  # noqa: F821
     **exe_options,
 )
 
+programs = [exe]
+if IS_WINDOWS:
+    # A Windows program either has a console or it has not, so the command line is a second one.
+    # It starts the same module, which goes by the name of the program (bflipper/__main__.py),
+    # and shares every library. The other systems use "bFlipper --cli".
+    # Without PyInstaller's start-up script for PySide6: that one loads QtCore, which no command uses.
+    programs.append(
+        EXE(  # noqa: F821
+            pyz,
+            [script for script in a.scripts if script[0] != "pyi_rth_pyside6"],
+            exclude_binaries=True,
+            name="bflipper-cli",
+            console=True,
+            upx=False,
+            icon=str(ICONS / "bflipper.ico"),
+            version=_windows_version_resource(command_line=True),
+        )
+    )
+
 coll = COLLECT(  # noqa: F821
-    exe,
+    *programs,
     a.binaries,
     a.datas,
     upx=False,

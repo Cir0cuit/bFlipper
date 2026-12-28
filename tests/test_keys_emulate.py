@@ -30,7 +30,7 @@ TV_TAP = EmulateConfig(KeyType.INFRARED, FlipperFilePath("infrared", "TV.ir"), i
 
 
 def open_device(fake: Any) -> FlipperDevice:
-    return FlipperDevice.open("fake", serial_factory=lambda _port: fake, stream_screen=False)
+    return FlipperDevice.open("fake", serial_factory=fake.open_port, stream_screen=False)
 
 
 @pytest.fixture
@@ -71,13 +71,13 @@ def test_nfc_starts_on_load_and_stops(device: FlipperDevice, fake: Any) -> None:
 
 def test_sub_ghz_press_waits_minimum_time(device: FlipperDevice, fake: Any) -> None:
     emulator = Emulator()
+    begin = time.perf_counter()
     assert emulator.start(device, GARAGE, confirmed=True)
     assert fake.ui.app_button == "0"
     press = next(r for r in fake.rpc_requests if r.HasField("app_button_press_request")).app_button_press_request
     assert (press.args, press.index) == ("", 0)
-    begin = time.monotonic()
     emulator.stop(device)
-    assert time.monotonic() - begin >= 0.1
+    assert time.perf_counter() - begin >= 0.15
     assert app_requests(fake)[-2:] == ["app_button_release_request", "app_exit_request"]
 
 
@@ -96,8 +96,9 @@ def test_infrared_tap_uses_press_release_and_no_release(device: FlipperDevice, f
     req = next(r for r in fake.rpc_requests if r.HasField("app_button_press_release_request"))
     assert req.app_button_press_release_request.index == 0
     emulator.stop(device)
-    assert app_requests(fake)[-1] == "app_exit_request"
-    assert "app_button_release_request" not in app_requests(fake)  # critic X1
+    assert app_requests(fake)[-1] == "app_button_press_release_request"  # no release (critic X1), the app stays open
+    device.close_idle_app()
+    assert "app_exit_request" in app_requests(fake) and fake.running_app is None
 
 
 def test_infrared_hold_presses_by_index(device: FlipperDevice, fake: Any) -> None:
@@ -106,7 +107,7 @@ def test_infrared_hold_presses_by_index(device: FlipperDevice, fake: Any) -> Non
     assert emulator.start(device, hold, confirmed=True)
     assert fake.ui.app_button == "3"
     emulator.stop(device, force=True)
-    assert app_requests(fake)[-2:] == ["app_button_release_request", "app_exit_request"]
+    assert app_requests(fake)[-2:] == ["app_button_press_request", "app_button_release_request"]
 
 
 def test_old_firmware_presses_instead_of_press_release(
@@ -117,7 +118,7 @@ def test_old_firmware_presses_instead_of_press_release(
     assert emulator.start(device, TV_TAP, confirmed=True)
     emulator.stop(device, force=True)
     assert "app_button_press_release_request" not in app_requests(fake)
-    assert app_requests(fake)[-3:] == ["app_button_press_request", "app_button_release_request", "app_exit_request"]
+    assert app_requests(fake)[-2:] == ["app_button_press_request", "app_button_release_request"]
 
 
 def test_firmware_below_0_21_is_refused(device: FlipperDevice, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -136,7 +137,8 @@ def test_busy_flipper(device: FlipperDevice, fake: Any) -> None:
 def test_missing_file_closes_the_app(device: FlipperDevice, fake: Any) -> None:
     emulator = Emulator()
     missing = EmulateConfig(KeyType.NFC, FlipperFilePath("nfc", "Gone.nfc"))
-    assert not emulator.start(device, missing, confirmed=True)
+    with pytest.raises(EmulateError, match="could not load this key: File not found"):
+        emulator.start(device, missing, confirmed=True)
     assert emulator.current is None
     assert fake.ui.running_app is None
 
@@ -154,15 +156,17 @@ def test_forbidden_frequency(device: FlipperDevice, fake: Any, monkeypatch: pyte
     assert fake.ui.running_app is None
 
 
-def test_press_error_without_region_lock_returns_false(
+def test_press_error_without_region_lock_reports_the_text_of_the_app(
     device: FlipperDevice, fake: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def broken(**_kw: Any) -> None:
-        fake.app_error = (1, "Cannot parse file")
+        fake.app_error = (3, "Error in protocol parameters description")
         raise RpcError(flipper_pb2.ERROR_APP_CMD_ERROR, "app button press")
 
     monkeypatch.setattr(device, "app_button_press", broken)
-    assert not Emulator().start(device, GARAGE, confirmed=True)
+    with pytest.raises(EmulateError, match="^The Flipper could not send this key: Error in protocol"):
+        Emulator().start(device, GARAGE, confirmed=True)
+    assert fake.ui.running_app is None
 
 
 def test_app_start_retries_then_gives_up(device: FlipperDevice, fake: Any, monkeypatch: pytest.MonkeyPatch) -> None:

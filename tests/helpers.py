@@ -12,6 +12,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from bflipper.core import runtime
 from bflipper.core.settings import SavedDevice
 
 USB = SavedDevice("usb", "fake")
@@ -50,6 +51,38 @@ class Recorder:
         item = self.wait_for(predicate, timeout, start=start)
         with self._cond:
             return next(i for i in range(start, len(self.items)) if self.items[i] is item)
+
+
+def appimage_head(arch: str | None = None) -> bytes:
+    """The first 20 bytes of an AppImage of type 2 for ``arch`` (default: the processor of this run)."""
+    machine = {"x86_64": 62, "arm64": 183}.get(arch or runtime.build_arch(), 62)
+    return b"\x7fELF\x02\x01\x01\x00AI\x02" + bytes(5) + b"\x02\x00" + machine.to_bytes(2, "little")
+
+
+def wait_until(predicate: Callable[[], object], timeout: float = 30.0) -> None:
+    """Process Qt events until ``predicate()`` is true, and once more after that.
+
+    What the device worker published (``controller.status``) is true for the predicate a moment
+    before the pages have got the signal: the last round delivers what was sent by then.
+    """
+    from PySide6.QtWidgets import QApplication  # most users of this module do without Qt
+
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() > deadline:
+            raise AssertionError("condition not met in time")
+        QApplication.processEvents()
+        time.sleep(0.005)  # QTest.qWait keeps the GIL and slows the device worker
+    QApplication.processEvents()
+
+
+def wait_without_events(predicate: Callable[[], object], timeout: float = 30.0) -> None:
+    """Hold up the GUI thread until ``predicate()`` is true, as a busy computer does: the window hears of it later."""
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() > deadline:
+            raise AssertionError("condition not met in time")
+        time.sleep(0.005)
 
 
 def step_script(step: str) -> str:

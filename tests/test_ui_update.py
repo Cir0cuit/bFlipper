@@ -16,10 +16,12 @@ from typing import Any
 
 import httpx
 import pytest
+from helpers import appimage_head, wait_until
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QPushButton, QWidget
 
+from bflipper.app import _quit_request
 from bflipper.core import paths, runtime, selfapply
 from bflipper.core.qt_bridge import DeviceController, NetPool
 from bflipper.core.runtime import InstallKind
@@ -48,7 +50,7 @@ K = InstallKind
 API_HOST = "api.github.com"
 DL = "https://github.com/Cir0cuit/bFlipper/releases/download"
 PAGE = "https://github.com/Cir0cuit/bFlipper/releases/tag/v0.2.0"
-PAYLOAD = b"\x7fELF\x02\x01\x01\x00AI\x02" + b" the new version" * 3000
+PAYLOAD = appimage_head() + b" the new version" * 3000
 GENERATED_NOTES = "**Full Changelog**: https://github.com/Cir0cuit/bFlipper/compare/v0.1.0...v0.2.0"
 BUSY = "bFlipper is busy (Updating firmware). Install the update when that is done."
 NO_START = "The new version does not start on this computer. Nothing was changed."
@@ -212,16 +214,6 @@ class Popen:
         return self.process
 
 
-def wait_until(predicate: Callable[[], Any], timeout: float = 10.0) -> None:
-    """Process Qt events until ``predicate()`` is true."""
-    deadline = time.monotonic() + timeout
-    while not predicate():
-        if time.monotonic() > deadline:
-            raise AssertionError("condition not met in time")
-        QApplication.processEvents()
-        time.sleep(0.005)
-
-
 def settle(seconds: float = 0.15) -> None:
     """Let timers and queued calls run for a moment (to see that something does not happen)."""
     deadline = time.monotonic() + seconds
@@ -330,7 +322,7 @@ def appimage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """This process counts as the AppImage ``<tmp>/apps/bFlipper.AppImage``, and it can be replaced."""
     image = tmp_path / "apps" / "bFlipper.AppImage"
     image.parent.mkdir()
-    image.write_bytes(b"\x7fELF\x02\x01\x01\x00AI\x02 the running version")
+    image.write_bytes(appimage_head() + b" the running version")
     monkeypatch.setattr(runtime, "appimage_path", lambda executable=None, environ=None: image)
     monkeypatch.setattr(selfapply, "can_replace_appimage", lambda target=None: True)
     return image
@@ -1377,7 +1369,7 @@ def _no_device(_target: SavedDevice) -> Any:
     raise FlipperNotFound("No Flipper found.")
 
 
-def test_for_window_wires_the_main_window(app: QApplication) -> None:
+def test_for_window_wires_the_main_window(app: QApplication, monkeypatch: pytest.MonkeyPatch) -> None:
     settings = SettingsStore()
     device = DeviceController(settings, opener=_no_device, battery_interval=0)
     net = NetPool()
@@ -1394,6 +1386,15 @@ def test_for_window_wires_the_main_window(app: QApplication) -> None:
         device.set_exclusive("")
         window.show()
         assert not controller._blocked()
+        # An upload would be cut off as well: no offer, no restart and no "--quit" meanwhile.
+        files = next(page for page in window.pages if page.section == "files")
+        monkeypatch.setattr(selfapply, "action", lambda _kind: "install")
+        with monkeypatch.context() as patch:
+            patch.setattr(files, "busy_reason", lambda: "Uploading files")
+            assert controller._blocked()
+            assert controller.refusal() == ("bFlipper is busy (Uploading files). Install the update when that is done.")
+            assert _quit_request(window, controller) == "Uploading files"
+        assert not controller._blocked() and controller.refusal() == ""
         controller.shutdown()
     finally:
         window.quit_app()

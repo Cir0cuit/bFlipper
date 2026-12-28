@@ -60,6 +60,8 @@ SYNC_WAIT_TEXT = "Waiting for the sync to finish..."
 SYNC_BUSY_TEXT = "The keys are syncing. The buttons work again when the sync is done."
 #: Shown where a device job waits while a firmware update is copied to the Flipper.
 UPDATE_WAIT_TEXT = "Waiting for the firmware update to finish..."
+#: ``Status.message`` while the link is made again that had to be closed to end a cancelled transfer.
+RESTORING_TEXT = "Reconnecting after the cancelled transfer."
 #: Every text :func:`waiting_text` can put in the place of a job's own text.
 WAIT_TEXTS = (SYNC_WAIT_TEXT, UPDATE_WAIT_TEXT)
 
@@ -179,15 +181,19 @@ def sync_text(progress: float) -> str:
     return f"Syncing {round(progress * 100)}%"
 
 
-def waiting_text(status: Status, text: str, exclusive: str = "") -> str:
+def waiting_text(status: Status, text: str, exclusive: str = "", occupied: str = "") -> str:
     """Text for a device job that has been submitted but has not reported anything yet.
 
     :data:`SYNC_WAIT_TEXT` while the sync runs, :data:`UPDATE_WAIT_TEXT` while ``exclusive``
-    (``DeviceController.exclusive``, set during a firmware update) is not empty, else ``text``.
+    (``DeviceController.exclusive``, set during a firmware update) is not empty, "Waiting for the
+    command line to finish..." while ``occupied`` (``DeviceController.occupied``) names what else
+    holds the Flipper, else ``text``.
     """
     if status.state is ConnectionState.SYNCHRONIZING:
         return SYNC_WAIT_TEXT
-    return UPDATE_WAIT_TEXT if exclusive else text
+    if exclusive:
+        return UPDATE_WAIT_TEXT
+    return f"Waiting for {occupied} to finish..." if occupied else text
 
 
 def unavailable(status: Status, purpose: str = "use it") -> Notice | None:

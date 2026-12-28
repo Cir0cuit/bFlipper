@@ -307,7 +307,7 @@ def test_subghz_press_release_refused_on_momentum() -> None:
     from bflipper.flipper.transport import FlipperTransport
 
     fake = FakeFlipper(fork="Momentum")
-    t = FlipperTransport(port="fake", serial_factory=lambda _p: fake)
+    t = FlipperTransport(port="fake", serial_factory=fake.open_port)
     t.open()
     dev = FlipperDevice(t)
     try:

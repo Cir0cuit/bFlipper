@@ -46,7 +46,8 @@ def test_key_type_table_matches_android() -> None:
         ("iButton", "ibtn", "ibutton", "iButton"),
     ]
     assert KeyType.from_extension("ibtn") is KeyType.I_BUTTON
-    assert KeyType.from_extension("NFC") is None
+    assert KeyType.from_extension("NFC") is KeyType.NFC  # as in the Flipper's file browser
+    assert KeyType.from_extension("txt") is None
     assert KeyType.from_folder("lfrfid") is KeyType.RFID
     assert KeyType.RFID.folder_on_flipper == "/ext/lfrfid"
 
@@ -92,6 +93,7 @@ def test_flipper_file_path() -> None:
 def test_name_filter() -> None:
     assert filter_key_name("Gar/age:Door*2026 é!") == "GarageDoor2026 !"
     assert filter_key_name("x" * 30) == "x" * 21
+    assert filter_key_name("Gate+v1.2*" + "x" * 30, limit=34, keep="Gate+v1.2") == "Gate+v1.2" + "x" * 25
     assert is_valid_key_name("Door 1")
     assert not is_valid_key_name("Door/1")
     assert not is_valid_key_name("   ")
@@ -113,8 +115,43 @@ def test_parse_sub_ghz_key() -> None:
     assert parsed.name == "Gate"
     assert parsed.key_type is KeyType.SUB_GHZ
     assert parsed.protocol == "Princeton"
-    assert parsed.fields == [("Protocol", "Princeton"), ("Key", "00 00 00 00 00 95 D5 D4")]
+    assert parsed.fields == [
+        ("Protocol", "Princeton"),
+        ("Key", "00 00 00 00 00 95 D5 D4"),
+        ("Bits", "24"),
+        ("Frequency", "433.92 MHz"),
+        ("Modulation", "AM650"),
+    ]
     assert parsed.total_time_ms is None
+
+
+@pytest.mark.parametrize(
+    ("frequency", "preset", "expected"),
+    [
+        ("433920000", "FuriHalSubGhzPresetOok650Async", ("433.92 MHz", "AM650")),
+        ("868000000", "FuriHalSubGhzPreset2FSKDev476Async", ("868 MHz", "FM476")),
+        ("315000001", "FuriHalSubGhzPresetCustom", ("315.000001 MHz", "Custom")),
+        ("?", "Own", ("?", "Own")),
+    ],
+)
+def test_sub_ghz_radio_settings(frequency: str, preset: str, expected: tuple[str, str]) -> None:
+    content = f"Frequency: {frequency}\nPreset: {preset}\nProtocol: Princeton\nBit: 24\nKey: 00 01\nTE: 400\n"
+    parsed = parse_key(FlipperFilePath("subghz", "Gate.sub"), content.encode())
+    assert parsed.fields == [
+        ("Protocol", "Princeton"),
+        ("Key", "00 01"),
+        ("Bits", "24"),
+        ("Frequency", expected[0]),
+        ("Modulation", expected[1]),
+    ]
+
+
+@pytest.mark.parametrize(("kind", "label"), [("DS1990", "Rom Data"), ("Cyfral", "Data"), ("Metakom", "Data")])
+def test_parse_ibutton_version_2(kind: str, label: str) -> None:
+    """What every current firmware writes; version 1 is in the test below."""
+    content = f"Filetype: Flipper iButton key\nVersion: 2\nProtocol: {kind}\n{label}: 01 02\n".encode()
+    parsed = parse_key(FlipperFilePath("ibutton", "Door.ibtn"), content)
+    assert parsed.protocol == kind and parsed.fields == [("Key Type", kind), ("Data", "01 02")]
 
 
 def test_parse_sub_ghz_raw_total_time() -> None:

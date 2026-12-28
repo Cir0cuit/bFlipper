@@ -5,6 +5,7 @@
     python packaging/smoke_test.py bundle dist/installer/bFlipper-0.2.0-x86_64.AppImage --version 0.2.0 --extract
     python packaging/smoke_test.py report report.json --version 0.2.0 --kind appimage
     python packaging/smoke_test.py report report.json --version 0.2.0 --theme-plugin libqgtk3.so
+    python packaging/smoke_test.py cli dist/bFlipper/bFlipper --version 0.2.0
     python packaging/smoke_test.py portable dist\\installer\\bFlipper-0.2.0-windows-portable.zip --version 0.2.0
     python packaging/smoke_test.py installer dist\\installer\\bFlipper-0.2.0-windows-setup.exe --version 0.2.0
 
@@ -18,7 +19,9 @@ bundle     runs ``<program> --self-test=<file>`` and compares the report with th
 report     checks a report that was written elsewhere, for example inside a container.
            --theme-plugin names the theme plugin Qt must have loaded for the desktop there
            (libqgtk3.so on a GTK desktop), or "none" when it must have gone on without one.
-portable   (Windows) unpacks the portable ZIP and checks the program in it.
+cli        runs the command line of the program ("bFlipper --cli", or bflipper-cli.exe itself):
+           "--version", and "devices --json", which opens no Flipper.
+portable   (Windows) unpacks the portable ZIP and checks both programs in it.
 installer  (Windows) installs into a temporary folder, checks the installed copy, installs
            again over the running copy the way bFlipper's own updater does, asks the copy to
            quit, uninstalls, and checks that no user data was touched.
@@ -49,6 +52,8 @@ TIMEOUT = 180
 APP_GUID = "{EB75A5BB-5328-40CD-AB3E-CC7B1250BB41}"
 APP_MUTEX = "Cir0cuit.bFlipper.Running"
 KINDS = ("source", "windows-installer", "windows-portable", "appimage", "macos-app", "folder")
+# The command line program of the Windows build (packaging/bflipper.spec).
+CLI_PROGRAM = "bflipper-cli"
 # How bFlipper starts Setup when it updates itself (src/bflipper/core/selfapply.py).
 INSTALLER_ARGS = ("/SP-", "/SILENT", "/NORESTART", "/RELAUNCH=1", "/WAITAPP=30")
 # An install or uninstall that a script runs: no window, no questions.
@@ -175,6 +180,40 @@ def check_bundle(
     return report
 
 
+def check_command_line(program: Path, version: str) -> dict[str, Any]:
+    """Run the command line of ``program``; returns the answer to "devices --json"."""
+    if not program.is_file():
+        raise SmokeTestError(f"{program} does not exist")
+    command = [str(program), *([] if program.stem == CLI_PROGRAM else ["--cli"])]
+
+    def run(*arguments: str) -> str:
+        try:
+            done = subprocess.run(  # noqa: S603 - the program under test
+                [*command, *arguments], env=env, capture_output=True, timeout=TIMEOUT, check=False
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise SmokeTestError(f"{program.name} {' '.join(arguments)} did not finish in {TIMEOUT} s") from exc
+        output = done.stdout.decode("utf-8", "replace")
+        if done.returncode != 0:
+            text = f"{output}\n{done.stderr.decode('utf-8', 'replace')}".strip()
+            raise SmokeTestError(f"{program.name} {' '.join(arguments)} ended with {done.returncode}:\n{text}")
+        return output
+
+    with tempfile.TemporaryDirectory(prefix="bflipper-smoke-") as home:
+        env = {**os.environ, "BFLIPPER_HOME": home}
+        printed = run("--version").strip()
+        if printed != f"bFlipper {version}":
+            raise SmokeTestError(f"{program.name} --version wrote {printed!r}, expected 'bFlipper {version}'")
+        printed = run("devices", "--json")
+    try:
+        answer = json.loads(printed)
+    except ValueError as exc:
+        raise SmokeTestError(f"{program.name} devices --json wrote no JSON:\n{printed}") from exc
+    if not isinstance(answer, dict) or answer.get("ok") is not True or not isinstance(answer.get("devices"), list):
+        raise SmokeTestError(f"{program.name} devices --json has an unexpected answer:\n{printed}")
+    return answer
+
+
 def check_report_file(
     file: Path, version: str, kind: str | None = None, theme_plugin: str | None = None
 ) -> dict[str, Any]:
@@ -201,7 +240,9 @@ def check_portable(archive: Path, version: str) -> dict[str, Any]:
         program = Path(tmp) / "bFlipper.exe"
         if not program.is_file():
             raise SmokeTestError(f"{archive.name} has no bFlipper.exe at its top level")
-        return check_bundle(program, version, "windows-portable")
+        report = check_bundle(program, version, "windows-portable")
+        check_command_line(Path(tmp) / f"{CLI_PROGRAM}.exe", version)
+        return report
 
 
 def _wait_until(condition: Callable[[], bool], seconds: float) -> bool:
@@ -304,6 +345,7 @@ def check_installer(setup: Path, version: str) -> dict[str, Any]:
             command = [str(setup), *QUIET_ARGS, f"/DIR={target}", f"/LOG={log}", "/MERGETASKS=!desktopicon"]
             _run_setup(command, log, env, setup.name)
             report = check_bundle(program, version, "windows-installer")
+            check_command_line(target / f"{CLI_PROGRAM}.exe", version)
             # bFlipper recognises an installed copy by this registry value.
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, uninstall_key) as key:
                 app_path = str(winreg.QueryValueEx(key, "Inno Setup: App Path")[0])
@@ -375,7 +417,7 @@ def check_installer(setup: Path, version: str) -> dict[str, Any]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
-    parser.add_argument("mode", choices=["bundle", "report", "portable", "installer"])
+    parser.add_argument("mode", choices=["bundle", "report", "cli", "portable", "installer"])
     parser.add_argument("path", type=Path, help="the bFlipper program or AppImage, a report, the ZIP or setup.exe")
     parser.add_argument("--version", required=True, help="the version this build must report")
     parser.add_argument("--kind", choices=KINDS, help="bundle, report: the install kind the program must report")
@@ -392,6 +434,8 @@ def main(argv: list[str] | None = None) -> int:
             report = check_bundle(path, args.version, args.kind, platform=args.platform, extract=args.extract)
         elif args.mode == "report":
             report = check_report_file(path, args.version, args.kind, args.theme_plugin)
+        elif args.mode == "cli":
+            report = check_command_line(path, args.version)
         elif args.mode == "portable":
             report = check_portable(path, args.version)
         else:

@@ -50,7 +50,11 @@ __all__ = [
     "confirm_transmit",
     "fill_fields",
     "is_dark",
+    "keys_text",
+    "names_text",
+    "pick_folder",
     "pick_key_file",
+    "pick_key_files",
     "save_file_name",
     "show_message",
     "sync_pixmap",
@@ -229,6 +233,19 @@ def type_badge(key_type: KeyType | None, height: int = 40, *, deleted: bool = Fa
 def sync_pixmap(state: str, color: str, size: int = 20, angle: float = 0.0) -> QPixmap:
     """Sync state icon (``"synced"``, ``"syncing"``, ``"waiting"``, ``"not_synced"``), rotated by ``angle``."""
     return asset_pixmap(SYNC_ICONS[state], size, color, angle=angle)
+
+
+def keys_text(count: int) -> str:
+    """``"1 key"``, ``"3 keys"``."""
+    return "1 key" if count == 1 else f"{count} keys"
+
+
+def names_text(names: list[str], limit: int = 5) -> str:
+    """``"A, B and C"``; a long list ends in ``"and 26 more"``."""
+    shown, rest = names[:limit], len(names) - limit
+    if rest > 0:
+        return f"{', '.join(shown)} and {rest} more"
+    return " and ".join([", ".join(shown[:-1]), shown[-1]] if len(shown) > 1 else shown)
 
 
 def fill_fields(form: QFormLayout, fields: list[tuple[str, str]]) -> None:
@@ -449,3 +466,14 @@ def pick_key_file(parent: QWidget) -> str | None:
     """Pick a key file on this computer; ``None`` when cancelled."""
     path, _filter = QFileDialog.getOpenFileName(parent, "Import key file", "", f"{_KEY_FILTER};;All files (*)")
     return path or None
+
+
+def pick_key_files(parent: QWidget) -> list[str]:
+    """Pick key files on this computer; none when cancelled."""
+    paths, _filter = QFileDialog.getOpenFileNames(parent, "Import key files", "", f"{_KEY_FILTER};;All files (*)")
+    return paths
+
+
+def pick_folder(parent: QWidget, title: str) -> str | None:
+    """Pick a folder on this computer; ``None`` when cancelled."""
+    return QFileDialog.getExistingDirectory(parent, title) or None

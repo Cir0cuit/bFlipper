@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 from bflipper.core.archive import ArchiveError, ArchiveKey, ArchiveStore
 from bflipper.core.cloud.sharing import ShareError
 from bflipper.core.keys import FlipperFilePath, parse_fff, parse_key
+from bflipper.core.keys.store import storable_name
 from bflipper.core.qt_bridge import NetPool, error_text
 from bflipper.ui.pages import archive_common
 from bflipper.ui.pages.key_dialogs import NameField
@@ -44,7 +45,7 @@ _RECEIVE_ERRORS = {
 
 
 class OpenLinkDialog(QDialog):
-    """Paste a link (``flpr.app``, ``flipperkey:``, ``lab.flipper.net``) or pick a key file.
+    """Paste a link (``flpr.app``, ``flipperkey:``, ``lab.flipper.net/apps``) or pick a key file.
 
     Args:
         theme: for the inline error colour.
@@ -200,7 +201,7 @@ class AddKeyDialog(QDialog):
         self._content = content
         parsed = parse_key(self._path, content)
         self.badge.setPixmap(archive_common.type_badge(key_type, 40))
-        self.name.setText(self._store.find_available_path(self._path).stem)
+        self.name.set_name(self._store.find_available_path(self._path.with_stem(storable_name(self._path.stem))).stem)
         self.kind.setText(key_type.title)
         archive_common.fill_fields(self.fields, parsed.fields)
         self.error.clear()
@@ -211,7 +212,7 @@ class AddKeyDialog(QDialog):
 
     def _save(self) -> None:
         assert self._content is not None
-        target = self._path.with_stem(self.name.text().strip())
+        target = self._path.with_stem(self.name.name())
         try:
             key = self._store.add_key(target, self._content)
         except ArchiveError as exc:

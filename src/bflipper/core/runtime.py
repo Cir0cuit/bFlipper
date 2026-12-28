@@ -2,9 +2,9 @@
 
 A release build is a PyInstaller folder: its launcher points the dynamic loader and Qt at the
 libraries inside the bundle through environment variables. Programs bFlipper starts inherit
-them: ``xdg-open`` (through Qt's ``QDesktopServices``), the desktop database tools of the link
-handler and the Mfkey32 helper would load bFlipper's copies of Qt, glib and libstdc++ instead
-of the system's and fail without a message. :func:`system_environment` gives such a program
+them: ``xdg-open`` (through Qt's ``QDesktopServices``) and the desktop database tools of the link
+handler would load bFlipper's copies of Qt, glib and libstdc++ instead of the system's and fail
+without a message. :func:`system_environment` gives such a program
 the environment it would have had, and :func:`popen` starts it that way.
 
 The module also holds the names that the installer, the release workflow and the updater share:
@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import platform as _platform
+import re
 import shutil
 import subprocess
 import sys
@@ -66,6 +67,7 @@ __all__ = [
     "open_external",
     "popen",
     "portal_answers",
+    "pyside_loses_references",
     "qt_theme_arguments",
     "relaunch_environment",
     "setup_running",
@@ -90,7 +92,7 @@ WINDOWS_SETUP_MUTEX = "Cir0cuit.bFlipper.Setup"
 CHECKSUMS_NAME = "SHA256SUMS.txt"
 #: The versions releases are built and tried with. Must equal uv.lock (tests/test_project_meta.py).
 TESTED_VERSIONS = {
-    "PySide6": "6.12.0",
+    "PySide6": "6.12.1",
     "bleak": "3.1.0",
     "dbus-fast": "5.2.0",
     "winrt-runtime": "4.2.0",
@@ -127,6 +129,7 @@ ASSET_SUFFIX = {
     (InstallKind.WINDOWS_INSTALLER, "x86_64"): "windows-setup.exe",
     (InstallKind.WINDOWS_PORTABLE, "x86_64"): "windows-portable.zip",
     (InstallKind.APPIMAGE, "x86_64"): "x86_64.AppImage",
+    (InstallKind.APPIMAGE, "arm64"): "aarch64.AppImage",
     (InstallKind.MACOS_APP, "arm64"): "macos-arm64.dmg",
     (InstallKind.MACOS_APP, "x86_64"): "macos-x86_64.dmg",
 }
@@ -135,7 +138,15 @@ ASSET_SUFFIX = {
 _UNINSTALL_KEY = rf"Software\Microsoft\Windows\CurrentVersion\Uninstall\{WINDOWS_APP_ID}_is1"
 _UNINSTALL_VALUE = "Inno Setup: App Path"
 
-_ARCH = {"amd64": "x86_64", "x64": "x86_64", "x86_64": "x86_64", "arm64": "arm64", "aarch64": "arm64", "win32": "x86"}
+_ARCH = {
+    "amd64": "x86_64",
+    "x64": "x86_64",
+    "x86_64": "x86_64",
+    "arm64": "arm64",
+    "aarch64": "arm64",
+    "win32": "x86",
+    "i386": "x86",
+}
 
 # Variables that can carry a path into the bundle.
 _BUNDLE_VARS = (
@@ -317,19 +328,32 @@ def install_kind(
     return InstallKind.FOLDER
 
 
+def _linux_build_machine(multiarch: str | None = None) -> str:
+    """The processor the interpreter was compiled for (``aarch64``, ``arm``), ``""`` when it does not say.
+
+    ``platform.machine()`` names the kernel instead, and that can be another one: a 64-bit
+    kernel also runs 32-bit programs.
+    """
+    triplet = getattr(sys.implementation, "_multiarch", "") if multiarch is None else multiarch
+    return str(triplet).partition("-")[0].lower()  # "aarch64-linux-gnu", "arm-linux-gnueabihf"
+
+
 def build_arch(
     *, platform: str = sys.platform, machine: str | None = None, sysconfig_platform: str | None = None
 ) -> str:
     """Processor architecture of the running build: ``x86_64``, ``arm64``, else the name in lower case.
 
-    On Windows this is what the program was built for (an x86_64 build on an ARM computer stays
-    ``x86_64``, and keeps getting that download).
+    On Windows and Linux this is what the program was built for: an x86_64 build on an ARM
+    computer stays ``x86_64`` and keeps getting that download, and a 32-bit Python on the 64-bit
+    kernel of Raspberry Pi OS is ``arm``, although the machine calls itself ``aarch64``.
     """
     if platform == "win32":
         name = (sysconfig.get_platform() if sysconfig_platform is None else sysconfig_platform).lower()
         name = name.removeprefix("win-")
+    elif machine is None:
+        name = (_linux_build_machine() if platform.startswith("linux") else "") or _platform.machine().lower()
     else:
-        name = (_platform.machine() if machine is None else machine).lower()
+        name = machine.lower()
     return _ARCH.get(name, name)
 
 
@@ -363,11 +387,20 @@ def link_arguments(arguments: Sequence[str]) -> list[str]:
     """The links and files among command line arguments (without the program name).
 
     With a ``--`` only what follows it counts. Anything that starts with ``--`` is never a link.
+    A file gets its whole path: the copy that already runs, which may open it, has another
+    working folder.
     """
     items = list(arguments)
     if "--" in items:
         items = items[items.index("--") + 1 :]
-    return [item for item in items if not item.startswith("--")]
+    return [_whole_path(item) for item in items if not item.startswith("--")]
+
+
+def _whole_path(item: str) -> str:
+    """``item`` as an absolute path when it names a file here; links and anything else unchanged."""
+    if re.match(r"[A-Za-z][A-Za-z0-9+.-]+:", item) or not os.path.isfile(item):  # one letter: a Windows drive
+        return item
+    return os.path.abspath(item)
 
 
 def portal_answers(timeout: float = _PORTAL_TIMEOUT) -> bool:
@@ -728,6 +761,25 @@ def lazy_imports_broken() -> bool:
     import concurrent.futures  # noqa: PLC0415 - only needed for the probe
 
     return type(getattr(concurrent.futures, "ThreadPoolExecutor", None)).__name__ == "lazy_import"
+
+
+def pyside_loses_references() -> bool:
+    """``True`` when calls into the loaded PySide6 use up the references of ``None``.
+
+    PySide6 6.12.0 was built as if every Python had immortal constants, which came with Python
+    3.12. On Python 3.11 each call that returns nothing takes one reference of ``None`` away, and
+    the interpreter ends the process at zero, some 200 page changes after the start. The lock and
+    pyproject.toml leave that version out; this finds an environment that still has it. Call after
+    PySide6 was imported.
+    """
+    core = sys.modules.get("PySide6.QtCore")
+    if core is None or sys.version_info >= (3, 12):
+        return False
+    probe = core.QTimer()
+    before = sys.getrefcount(None)
+    for _ in range(100):  # far fewer than there are references at any time
+        probe.setInterval(0)
+    return before - sys.getrefcount(None) >= 50
 
 
 def build_info() -> dict[str, Any]:

@@ -11,11 +11,10 @@ from pathlib import Path
 
 import shiboken6
 from PySide6.QtCore import QByteArray, QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QKeySequence, QPainter, QPalette, QPixmap, QShortcut
+from PySide6.QtGui import QColor, QPainter, QPalette, QPixmap, QShortcut
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QCheckBox,
-    QFileDialog,
     QHBoxLayout,
     QInputDialog,
     QLabel,
@@ -31,6 +30,7 @@ from bflipper import resources
 from bflipper.core.qt_bridge import GuiCaller
 from bflipper.core.settings import Option, SettingsStore
 from bflipper.core.worker import ProgressFn
+from bflipper.ui import shortcuts
 from bflipper.ui.theme import ACCENT, Colors, ThemeManager
 from bflipper.ui.widgets.layout import label
 
@@ -46,7 +46,6 @@ __all__ = [
     "link_button",
     "picture_path",
     "pill",
-    "pick_file",
 ]
 
 TOOLS_PICTURES = resources.RESOURCE_DIR / "tools"
@@ -94,12 +93,6 @@ def ask_text(parent: QWidget, title: str, prompt: str, default: str = "") -> str
     """A one-line text prompt; ``None`` when cancelled."""
     text, ok = QInputDialog.getText(parent, title, prompt, QLineEdit.EchoMode.Normal, default)
     return text if ok else None
-
-
-def pick_file(parent: QWidget, title: str) -> str | None:
-    """Pick an existing file; ``None`` when cancelled."""
-    path, _filter = QFileDialog.getOpenFileName(parent, title)
-    return path or None
 
 
 def gui_progress(owner: QWidget, gui: GuiCaller, report: ProgressFn) -> ProgressFn:
@@ -222,10 +215,10 @@ def header(title: str, back: Callable[[], None], step: str = "") -> tuple[QWidge
     back_button.setArrowType(Qt.ArrowType.LeftArrow)
     back_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
     back_button.setIconSize(QSize(10, 10))
-    back_button.setToolTip("Back (Esc)")
+    back_button.setToolTip(shortcuts.with_keys("Back", "tools.back"))
     back_button.setCursor(Qt.CursorShape.PointingHandCursor)
     back_button.clicked.connect(back)
-    for keys in (QKeySequence(Qt.Key.Key_Escape), QKeySequence("Alt+Left")):
+    for keys in shortcuts.sequences("tools.back"):
         shortcut = QShortcut(keys, back_button)
         shortcut.activated.connect(back)
     title_label = label(title, "subtitle")

@@ -3,6 +3,10 @@
 :class:`Settings` holds the typed core settings. Feature modules keep their own values in
 namespaces (:meth:`SettingsStore.get` / :meth:`SettingsStore.set`) so they never have to
 change this module. Every change is written to disk at once (atomic replace).
+
+The settings file never stops bFlipper: a failed write keeps the value and is tried again with
+the next change, a file that cannot be read is left as it is, and a damaged one is kept as
+``settings.json.bad``.
 """
 
 from __future__ import annotations
@@ -11,10 +15,13 @@ import dataclasses
 import json
 import logging
 import os
+import sys
 import threading
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Generic, Literal, TypeVar
+from typing import Any, Generic, Literal, TypeVar, get_args
 
 from bflipper.core import paths
 
@@ -48,6 +55,11 @@ logger = logging.getLogger(__name__)
 TransportKind = Literal["usb", "ble"]
 Theme = Literal["system", "light", "dark"]
 _FILE_NAME = "settings.json"
+#: Pauses between the attempts to read the file at the start. A virus scanner, a sync client or
+#: a roaming profile can hold it for a moment.
+_READ_RETRIES_S = (0.1, 0.2, 0.3, 0.4)
+#: The same for replacing the file, on Windows only: elsewhere an open file can be replaced.
+_REPLACE_RETRIES_S = (0.02, 0.05, 0.1)
 
 
 @dataclass(frozen=True)
@@ -91,21 +103,28 @@ class Settings:
 
     @classmethod
     def from_json(cls, raw: dict[str, Any]) -> Settings:
-        """Build settings from a parsed file, skipping unknown or malformed values."""
-        known = {f.name for f in dataclasses.fields(cls)}
-        values = {k: v for k, v in raw.items() if k in known}
-        device = values.pop("saved_device", None)
-        settings = cls(**values)
+        """Build settings from a parsed file, skipping unknown keys and values of the wrong type."""
+        settings = cls()
+        for flag in ("auto_connect", "ignore_unsupported_version", "minimize_to_tray"):
+            if isinstance(raw.get(flag), bool):
+                setattr(settings, flag, raw[flag])
+        theme, section = raw.get("theme"), raw.get("last_section")
+        if theme in get_args(Theme):
+            settings.theme = theme  # type: ignore[assignment]
+        if isinstance(section, str):
+            settings.last_section = section
+        device = raw.get("saved_device")
         if isinstance(device, dict) and device.get("transport") in ("usb", "ble"):
+            address, name, color = (device.get(key) for key in ("address", "name", "color"))
             settings.saved_device = SavedDevice(
                 transport=device["transport"],
-                address=str(device.get("address", "")),
-                name=str(device.get("name", "")),
-                color=device.get("color"),
+                address=address if isinstance(address, str) else "",
+                name=name if isinstance(name, str) else "",
+                color=color if isinstance(color, str) else None,
             )
-        if not isinstance(settings.namespaces, dict):
-            settings.namespaces = {}
-        settings.namespaces = {k: v for k, v in settings.namespaces.items() if isinstance(v, dict)}
+        namespaces = raw.get("namespaces")
+        if isinstance(namespaces, dict):
+            settings.namespaces = {k: v for k, v in namespaces.items() if isinstance(v, dict)}
         return settings
 
 
@@ -114,11 +133,23 @@ class SettingsStore:
 
     Args:
         path: file to use; defaults to ``settings.json`` in :func:`paths.config_dir`.
+        read_only: never touch the file, also not a damaged one. Changes count for this object only.
+
+    Attributes:
+        load_problem: what was wrong with the file at the start, for the user; ``""`` if nothing.
+        on_save_error: called with a text for the user when a change could not be saved, on the
+            thread that made it; once until a write works again.
     """
 
-    def __init__(self, path: Path | None = None) -> None:
+    def __init__(self, path: Path | None = None, *, read_only: bool = False) -> None:
         self.path = path or paths.config_dir() / _FILE_NAME
+        self._read_only = read_only
+        self.load_problem = ""
+        self.on_save_error: Callable[[str], None] | None = None
         self._lock = threading.RLock()
+        self._unsaved = False  # the last write failed
+        self._unread = False  # the file could not be read, so it must not be overwritten
+        self._changes: set[tuple[str, str]] = set()  # (namespace or "", name) changed since then
         self._settings = self._load()
 
     @property
@@ -129,6 +160,8 @@ class SettingsStore:
     def update(self, **changes: Any) -> None:
         """Change core fields (e.g. ``update(theme="dark")``) and save.
 
+        A failed write does not raise: the value counts, and it is saved later (:meth:`flush`).
+
         Raises:
             AttributeError: unknown field name.
         """
@@ -137,6 +170,7 @@ class SettingsStore:
                 if not hasattr(self._settings, name) or name == "namespaces":
                     raise AttributeError(f"unknown setting {name!r}")
                 setattr(self._settings, name, value)
+                self._changes.add(("", name))
             self._save()
 
     def get(self, namespace: str, key: str, default: Any = None) -> Any:
@@ -145,32 +179,105 @@ class SettingsStore:
             return self._settings.namespaces.get(namespace, {}).get(key, default)
 
     def set(self, namespace: str, key: str, value: Any) -> None:
-        """Store a JSON-serialisable feature value and save."""
+        """Store a JSON-serialisable feature value and save (like :meth:`update`)."""
         json.dumps(value)  # fail early on values the file cannot hold
         with self._lock:
             self._settings.namespaces.setdefault(namespace, {})[key] = value
+            self._changes.add((namespace, key))
             self._save()
 
+    def flush(self) -> None:
+        """Try once more to save what an earlier write could not (called at quit)."""
+        with self._lock:
+            if self._unsaved:
+                self._save()
+
     def _load(self) -> Settings:
+        pauses = iter(_READ_RETRIES_S)
+        while True:
+            try:
+                return self._read()
+            except OSError as exc:
+                pause = next(pauses, None)
+                if pause is None:
+                    logger.warning("settings file %s unreadable, using defaults: %s", self.path, exc)
+                    self._unread = True
+                    self.load_problem = (
+                        f"Your settings could not be read ({exc}). bFlipper uses the standard settings and saves "
+                        f"no changes until it can read {self.path}."
+                    )
+                    return Settings()
+                time.sleep(pause)
+
+    def _read(self) -> Settings:
+        """The settings in the file; the defaults when there is none, or a damaged one (which is kept).
+
+        Raises:
+            OSError: the file cannot be read, or it is damaged and cannot be moved out of the way.
+        """
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            data = self.path.read_bytes()
         except FileNotFoundError:
             return Settings()
-        except (OSError, ValueError) as exc:
-            logger.warning("settings file %s unreadable, using defaults: %s", self.path, exc)
-            return Settings()
-        if not isinstance(raw, dict):
-            return Settings()
         try:
-            return Settings.from_json(raw)
-        except TypeError as exc:
-            logger.warning("settings file %s malformed, using defaults: %s", self.path, exc)
+            raw = json.loads(data.decode("utf-8-sig"))
+            if not isinstance(raw, dict):
+                raise ValueError("not a JSON object")
+        except (ValueError, RecursionError) as exc:
+            if self._read_only:
+                logger.warning("settings file damaged, using defaults: %s", exc)
+                self.load_problem = f"Your settings file is damaged and was not used: {self.path}"
+                return Settings()
+            kept = self.path.with_name(self.path.name + ".bad")
+            os.replace(self.path, kept)
+            logger.warning("settings file damaged, using defaults, kept as %s: %s", kept, exc)
+            self.load_problem = (
+                f"Your settings file was damaged, so bFlipper uses the standard settings. The file was kept as {kept}."
+            )
             return Settings()
+        return Settings.from_json(raw)
 
     def _save(self) -> None:
+        """Write the file (caller holds the lock). A failure is logged and reported, never raised."""
+        if self._read_only:
+            return
+        try:
+            if self._unread:
+                self._read_late()
+            self._write(json.dumps(self._settings.to_json(), indent=2))
+        except OSError as exc:
+            logger.warning("could not save the settings: %s", exc)
+            known = self._unsaved or self._unread  # load_problem has told the user
+            self._unsaved = True
+            if not known and self.on_save_error is not None:
+                self.on_save_error(f"Your settings could not be saved: {exc}")
+            return
+        self._unsaved = False
+
+    def _read_late(self) -> None:
+        """Read the file that could not be read at the start and put the changes made since into it."""
+        found, current = self._read(), self._settings
+        for namespace, name in self._changes:
+            if namespace:
+                found.namespaces.setdefault(namespace, {})[name] = current.namespaces[namespace][name]
+            else:
+                setattr(found, name, getattr(current, name))
+        self._settings = found
+        self._unread = False
+
+    def _write(self, text: str) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self._settings.to_json(), indent=2), encoding="utf-8")
+        with tmp.open("w", encoding="utf-8") as out:
+            out.write(text)
+            out.flush()
+            os.fsync(out.fileno())  # else a power loss can leave an empty file under the name
+        for pause in _REPLACE_RETRIES_S if sys.platform == "win32" else ():
+            try:
+                os.replace(tmp, self.path)
+                return
+            except PermissionError:  # another program holds the file
+                time.sleep(pause)
         os.replace(tmp, self.path)
 
 
@@ -239,7 +346,7 @@ USE_DEV_CATALOG: Option[bool] = Option("debug", "use_dev_catalog", False)
 EXPERIMENTAL_OPTIONS: Option[bool] = Option("experimental", "enabled", False)
 """Experimental options switch (``enabled_experimental_functions`` [4])."""
 FIRMWARE_NOTIFY: Option[bool] = Option("firmware", "notify_new_release", False)
-"""Tell the user about new firmware releases; replaces the Android push topic
+"""Tell the user about new official firmware releases; replaces the Android push topic
 (``notification_topic_update_enabled`` [27]) with a check of the firmware directory on start."""
 SELF_UPDATE_ON_START: Option[bool] = Option("selfupdate", "check_on_start", True)
 """Look for a new bFlipper release on GitHub when bFlipper starts and once a day while it runs.
@@ -249,7 +356,7 @@ SELF_UPDATE_PRERELEASES: Option[bool] = Option("selfupdate", "prereleases", Fals
 """Also offer pre-releases (the Android "internal" build type)."""
 
 CHANNEL_AUTO = "auto"
-"""Offer the channel of the installed firmware (Release when it is not known), critic X2."""
+"""Offer the channel of the installed official firmware (Release for any other firmware or channel), critic X2."""
 
 FIRMWARE_CHANNELS: tuple[tuple[str, str], ...] = (
     (CHANNEL_AUTO, "Same as installed firmware"),

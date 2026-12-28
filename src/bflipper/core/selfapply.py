@@ -5,7 +5,8 @@ What happens depends on the kind of copy that runs (:class:`bflipper.core.runtim
 - **Installer (Windows):** Setup is started and bFlipper stays up. Setup asks the running copy
   to quit, installs, and starts bFlipper again.
 - **AppImage:** the new file is copied next to the running one, checked, started once with
-  ``--self-test``, and then takes the place of the old file under the same name. The old file
+  ``--self-test``, and then takes the place of the old file under the same name. A file for
+  another processor is refused before anything is written. The old file
   is kept as ``.bflipper-update/previous`` until the new version has started. When the folder
   cannot be written, or ``.bflipper-update`` is there already and is not a folder of this user
   alone, the new file goes to the Downloads folder.
@@ -94,6 +95,10 @@ _CREATE_NEW_PROCESS_GROUP = 0x00000200
 
 _CANNOT_INSTALL = "This copy of bFlipper cannot install updates. Get the new version from the release page."
 _NO_START = "The new version does not start on this computer. Nothing was changed."
+_OTHER_PROCESSOR = "The downloaded file is for another kind of processor. Nothing was changed."
+
+# The processor an ELF file is for (e_machine), by the names of ``runtime.build_arch()``.
+_ELF_MACHINE = {"x86_64": 62, "arm64": 183}
 
 # A release file in the download folder: "bFlipper-<version>-<rest>".
 _DOWNLOAD_NAME = re.compile(r"bFlipper-(\d+(?:\.\d+){1,3})-.+", re.IGNORECASE)
@@ -157,6 +162,23 @@ def _is_appimage(path: Path) -> bool:
     except OSError:
         return False
     return head[:4] == b"\x7fELF" and head[8:11] == b"AI\x02"
+
+
+def _for_other_processor(path: Path) -> bool:
+    """``path`` is a program (ELF) for a processor this copy of bFlipper was not built for.
+
+    The self-test alone would not always notice: with an emulator installed (QEMU, FEX, box64)
+    a file for another processor starts, and passes.
+    """
+    try:
+        with path.open("rb") as handle:
+            head = handle.read(20)
+    except OSError:
+        return False
+    if head[:4] != b"\x7fELF" or len(head) < 20:
+        return False  # no program at all: _is_appimage() deals with it
+    wanted = _ELF_MACHINE.get(runtime.build_arch())
+    return wanted is not None and int.from_bytes(head[18:20], "big" if head[5] == 2 else "little") != wanted
 
 
 def _same_as_at_start(image: Path) -> bool:
@@ -314,6 +336,9 @@ def _open_disk_image(downloaded: Downloaded, popen: Callable[..., Any]) -> Apply
 
 
 def _update_appimage(downloaded: Downloaded, run: Callable[..., Any]) -> ApplyResult:
+    if _for_other_processor(downloaded.path):
+        logger.error("update: %s is not for %s", downloaded.path.name, runtime.build_arch())
+        raise ApplyError(_OTHER_PROCESSOR)
     target = runtime.appimage_path()
     if target is not None and can_replace_appimage(target) and _is_appimage(downloaded.path):
         try:

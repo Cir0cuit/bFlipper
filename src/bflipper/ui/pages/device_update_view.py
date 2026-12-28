@@ -83,7 +83,7 @@ class UpdateScreen(QWidget):
         self.mockup = FlipperMockup()
         self.mockup.setFixedSize(357, 150)
         self.mockup.set_screen("updating")
-        self.version = QLabel()
+        self.version = label("", plain=True)  # a file name can stand here
         self.version.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.version.setStyleSheet("font-size: 13pt; font-weight: 600;")
 
@@ -111,7 +111,7 @@ class UpdateScreen(QWidget):
         cancel_row.addStretch(1)
         progress_layout.addLayout(cancel_row)
 
-        self.failure = label("", "", wrap=True)
+        self.failure = label("", "", wrap=True, plain=True)
         self.failure.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.failure.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.failure.setOpenExternalLinks(True)
@@ -220,12 +220,17 @@ class UpdateScreen(QWidget):
         self.changelog.setVisible(bool(body))
 
     def show_failure(self, text: str, reason: FailureReason | None = None, *, can_retry: bool = True) -> None:
-        """Android's "Unable to update": the reason, Retry and Back to device."""
+        """Android's "Unable to update": the reason, Retry and Back to device.
+
+        After ``REBOOT`` the update is on the Flipper and waits for a restart, so nothing failed for good.
+        """
         self._failed = True
         self._on_cancel = None
-        self.title.setText("Unable to update")
+        restart = reason is FailureReason.REBOOT
+        self.title.setText("Restart your Flipper" if restart else "Unable to update")
         # Android shows "flash failed" for a full internal storage, the "dead" Flipper otherwise.
-        self.mockup.set_screen("flash_failed" if reason is FailureReason.INTERNAL_STORAGE_FULL else "dead")
+        full = reason is FailureReason.INTERNAL_STORAGE_FULL
+        self.mockup.set_screen("updating" if restart else "flash_failed" if full else "dead")
         self.mockup.set_device(self._color, False)
         self.progress_box.setVisible(False)
         self.failure.setText(text)

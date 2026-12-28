@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import sys
-import textwrap
 import threading
-from collections.abc import Iterator
-from pathlib import Path
+import time
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
@@ -15,9 +13,9 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtTest import QTest
 from test_ui_tools_support import USB, Harness, wait_until
 
-from bflipper.core import mfkey32
+from bflipper.core import crypto1
 from bflipper.core.connection import SYNC_WAIT_TEXT, UPDATE_WAIT_TEXT, ConnectionState
-from bflipper.core.mfkey32 import HELPER_CONSENT, HELPER_PATH, NONCE_LOG_PATH, SYSTEM_DICT_PATH, USER_DICT_PATH, Helper
+from bflipper.core.mfkey32 import NONCE_LOG_PATH, SYSTEM_DICT_PATH, USER_DICT_PATH
 from bflipper.ui.pages import registered_pages, tools_common
 from bflipper.ui.pages.tools import ToolsPage
 from bflipper.ui.pages.tools_mfkey32 import DELETE_AFTER
@@ -27,17 +25,9 @@ LINE_B = "Sec 0 key B cuid 0b0b0b0b nt0 77777777 nr0 88888888 ar0 99999999 nt1 a
 LINE_NONE = "Sec 5 key A cuid deadbeef nt0 00000001 nr0 00000002 ar0 00000003 nt1 00000004 nr1 00000005 ar1 00000006"
 LINE_SLOW = "Sec 1 key A cuid 51ee9000 nt0 00000001 nr0 00000002 ar0 00000003 nt1 00000004 nr1 00000005 ar1 00000006"
 
-# A stand-in for mfkey32v2: prints the key it "finds" for a card uid.
-HELPER_SCRIPT = textwrap.dedent(
-    """
-    import sys, time
-    keys = {"2a2a2a2a": "a0a1a2a3a4a5", "0b0b0b0b": "ffffffffffff"}
-    if sys.argv[1] == "51ee9000":
-        time.sleep(30)
-    if sys.argv[1] in keys:
-        print("Found Key: [" + keys[sys.argv[1]] + "]")
-    """
-)
+# What the stand-in for the calculation "finds", by card uid; for SLOW_UID it never ends by itself.
+KEYS = {0x2A2A2A2A: 0xA0A1A2A3A4A5, 0x0B0B0B0B: 0xFFFFFFFFFFFF}
+SLOW_UID = 0x51EE9000
 
 
 @pytest.fixture
@@ -49,12 +39,19 @@ def harness(fake: Any) -> Iterator[Harness]:
 
 
 @pytest.fixture
-def helper(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Helper:
-    script = tmp_path / "mfkey32v2.py"
-    script.write_text(HELPER_SCRIPT)
-    found = Helper("mfkey32v2", (sys.executable, str(script)))
-    monkeypatch.setattr(mfkey32, "configured_helper", lambda _store: found)
-    return found
+def solver(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Replace the calculation, which takes seconds for each key, by a lookup."""
+
+    def recover_key(uid: int, *_answers: int, tick: Callable[[], None] | None = None) -> int | None:
+        assert tick is not None
+        deadline = time.monotonic() + (30 if uid == SLOW_UID else 0)
+        tick()
+        while time.monotonic() < deadline:
+            time.sleep(0.01)
+            tick()  # raises when the calculation was stopped
+        return KEYS.get(uid)
+
+    monkeypatch.setattr(crypto1, "recover_key", recover_key)
 
 
 @pytest.fixture
@@ -100,12 +97,11 @@ def test_overview_opens_both_tools(page: ToolsPage, monkeypatch: pytest.MonkeyPa
 
 
 def test_mfkey32_calculates_and_saves_new_keys(
-    page: ToolsPage, fake: Any, helper: Helper, monkeypatch: pytest.MonkeyPatch
+    page: ToolsPage, fake: Any, solver: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     put_reader_data(fake, LINE_A, LINE_B, LINE_NONE)
     view = page.mfkey32
     page.show_mfkey32()
-    assert view.helper_status.text().startswith("Using ")
     QTest.mouseClick(view.start_button, Qt.MouseButton.LeftButton)
     assert view.running and view.stop_button.isVisibleTo(view)
     wait_until(lambda: view.results_card.isVisibleTo(view))
@@ -130,10 +126,11 @@ def test_mfkey32_calculates_and_saves_new_keys(
 
 
 def test_mfkey32_keeps_reader_data_when_asked(
-    page: ToolsPage, fake: Any, helper: Helper, monkeypatch: pytest.MonkeyPatch
+    page: ToolsPage, fake: Any, solver: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     put_reader_data(fake, LINE_A)
     view = page.mfkey32
+    assert view.delete_after.text() == "Delete the reader data after the calculation"
     view.delete_after.setChecked(False)
     assert not DELETE_AFTER.get(page.ctx.settings)
     view.start()
@@ -149,7 +146,7 @@ def test_mfkey32_keeps_reader_data_when_asked(
     assert asked == ["Delete reader data?"]
 
 
-def test_mfkey32_second_run_finds_no_new_keys(page: ToolsPage, fake: Any, helper: Helper) -> None:
+def test_mfkey32_second_run_finds_no_new_keys(page: ToolsPage, fake: Any, solver: None) -> None:
     put_reader_data(fake, LINE_A)
     fake.fs[USER_DICT_PATH] = b"a0a1a2a3a4a5\n"
     view = page.mfkey32
@@ -160,7 +157,7 @@ def test_mfkey32_second_run_finds_no_new_keys(page: ToolsPage, fake: Any, helper
     assert fake.fs[USER_DICT_PATH] == b"a0a1a2a3a4a5\n"
 
 
-def test_mfkey32_without_reader_data_explains_what_to_do(page: ToolsPage, helper: Helper) -> None:
+def test_mfkey32_without_reader_data_explains_what_to_do(page: ToolsPage, solver: None) -> None:
     view = page.mfkey32
     view.start()
     wait_until(lambda: view.message.is_error)
@@ -170,7 +167,7 @@ def test_mfkey32_without_reader_data_explains_what_to_do(page: ToolsPage, helper
     assert not view.results_card.isVisibleTo(view)
 
 
-def test_mfkey32_can_be_stopped(page: ToolsPage, fake: Any, helper: Helper, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_mfkey32_can_be_stopped(page: ToolsPage, fake: Any, solver: None, monkeypatch: pytest.MonkeyPatch) -> None:
     put_reader_data(fake, LINE_SLOW)
     monkeypatch.setattr(tools_common, "confirm", lambda *_a: True)
     view = page.mfkey32
@@ -183,7 +180,7 @@ def test_mfkey32_can_be_stopped(page: ToolsPage, fake: Any, helper: Helper, monk
 
 
 def test_mfkey32_stop_can_be_declined(
-    page: ToolsPage, fake: Any, helper: Helper, monkeypatch: pytest.MonkeyPatch
+    page: ToolsPage, fake: Any, solver: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     put_reader_data(fake, LINE_SLOW)
     monkeypatch.setattr(tools_common, "confirm", lambda *_a: False)
@@ -196,17 +193,7 @@ def test_mfkey32_stop_can_be_declined(
     wait_until(lambda: not view.running)
 
 
-def test_mfkey32_needs_a_helper(page: ToolsPage, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(mfkey32, "configured_helper", lambda _store: None)
-    monkeypatch.setattr(mfkey32, "downloaded_helper", lambda: None)
-    view = page.mfkey32
-    view.refresh_helper()
-    assert view.helper_status.text().startswith("No key helper yet.")
-    view.start()
-    assert view.message.text() == "Set up the key helper first." and not view.running
-
-
-def test_mfkey32_needs_a_connection(helper: Helper) -> None:
+def test_mfkey32_needs_a_connection(solver: None) -> None:
     h = Harness(None)
     tools = ToolsPage(h.ctx)
     try:
@@ -219,7 +206,7 @@ def test_mfkey32_needs_a_connection(helper: Helper) -> None:
 
 
 def test_mfkey32_status_changes_leave_its_messages_alone(
-    page: ToolsPage, harness: Harness, fake: Any, helper: Helper, monkeypatch: pytest.MonkeyPatch
+    page: ToolsPage, harness: Harness, fake: Any, solver: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     put_reader_data(fake, LINE_A)
     monkeypatch.setattr(tools_common, "confirm", lambda *_a: True)
@@ -251,7 +238,7 @@ def test_mfkey32_status_changes_leave_its_messages_alone(
 
 
 def test_mfkey32_keeps_errors_and_results_across_a_reconnect(
-    page: ToolsPage, harness: Harness, fake: Any, helper: Helper
+    page: ToolsPage, harness: Harness, fake: Any, solver: None
 ) -> None:
     view = page.mfkey32
     view.start()
@@ -270,7 +257,7 @@ def test_mfkey32_keeps_errors_and_results_across_a_reconnect(
     assert view.state_title.text() == "Reader Data Not Found" and view.connect_button.isHidden()
 
 
-def test_mfkey32_says_connecting_not_connect(helper: Helper) -> None:
+def test_mfkey32_says_connecting_not_connect(solver: None) -> None:
     release = threading.Event()
     h = Harness(None)
     tools = ToolsPage(h.ctx)
@@ -289,7 +276,7 @@ def test_mfkey32_says_connecting_not_connect(helper: Helper) -> None:
 
 
 def test_mfkey32_stage_follows_a_sync_or_update_that_starts_after_the_click(
-    page: ToolsPage, harness: Harness, fake: Any, helper: Helper
+    page: ToolsPage, harness: Harness, fake: Any, solver: None
 ) -> None:
     put_reader_data(fake, LINE_A)
     view, controller = page.mfkey32, harness.controller
@@ -315,67 +302,51 @@ def test_mfkey32_stage_follows_a_sync_or_update_that_starts_after_the_click(
     assert view.result is not None
 
 
-def test_choose_helper_program_asks_consent_for_mfkey_desktop_cli(
-    page: ToolsPage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_mfkey32_stop_ends_a_run_that_still_waits_for_a_sync(
+    page: ToolsPage, harness: Harness, fake: Any, solver: None
 ) -> None:
-    program = tmp_path / "mfkey_desktop_cli_windows_x86_64.exe"
-    program.write_bytes(b"MZ")
-    monkeypatch.setattr(tools_common, "pick_file", lambda *_a: str(program))
-    view, store = page.mfkey32, page.ctx.settings
-
-    monkeypatch.setattr(tools_common, "confirm", lambda *_a: False)
-    QTest.mouseClick(view.choose_button, Qt.MouseButton.LeftButton)
-    assert HELPER_PATH.get(store) == "" and not HELPER_CONSENT.get(store)
-
-    monkeypatch.setattr(tools_common, "confirm", lambda *_a: True)
-    QTest.mouseClick(view.choose_button, Qt.MouseButton.LeftButton)
-    assert HELPER_PATH.get(store) == str(program) and HELPER_CONSENT.get(store)
-    assert view.helper_status.text() == f"Using {program.name} (your program)."
-
-
-def test_choose_mfkey32v2_needs_no_consent(page: ToolsPage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    program = tmp_path / "mfkey32v2.exe"
-    program.write_bytes(b"MZ")
-    monkeypatch.setattr(tools_common, "pick_file", lambda *_a: str(program))
-    monkeypatch.setattr(tools_common, "confirm", lambda *_a: pytest.fail("no consent needed"))
-    page.mfkey32._choose()
-    assert HELPER_PATH.get(page.ctx.settings) == str(program)
+    """Stop takes effect at once, not when the sync that the run waits for is over."""
+    put_reader_data(fake, LINE_A)
+    view, controller = page.mfkey32, harness.controller
+    gate = threading.Event()
+    controller.submit(lambda _device, _ctx: gate.wait(10))  # the worker is busy, as it is during a sync
+    try:
+        view.start()
+        controller.set_sync_progress(0.1)
+        wait_until(lambda: view.stage_label.text() == SYNC_WAIT_TEXT)
+        view.stop()
+        assert not view.running and view.start_button.isVisibleTo(view) and not view.stop_button.isVisibleTo(view)
+        assert view.message.text() == "Stopped. You can start again later."
+        view.start()  # the next run is not ended by the late answer of the one that was stopped
+        assert view.running
+    finally:
+        gate.set()
+    controller.end_sync(False)
+    wait_until(lambda: view.result is not None)
+    assert not view.running and view.summary.text() == "1 new key added to the user dictionary."
+    assert fake.fs[USER_DICT_PATH] == b"A0A1A2A3A4A5\n"
 
 
-def test_download_helper_after_consent(page: ToolsPage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[bool] = []
+def test_mfkey32_stop_ends_a_save_that_still_waits(page: ToolsPage, harness: Harness, fake: Any, solver: None) -> None:
+    """The keys are calculated and their saving waits behind another job: Stop saves nothing."""
+    put_reader_data(fake, LINE_A)
+    view, controller = page.mfkey32, harness.controller
+    gate = threading.Event()
+    real_found = view._on_found
 
-    def fake_download(*, consent: bool, progress: Any, cancel_event: Any) -> Path:
-        calls.append(consent)
-        progress(5, 10)
-        progress(10, 10)
-        return tmp_path / "mfkey_desktop_cli_windows_x86_64.exe"
+    def found_while_the_worker_is_busy(*args: Any) -> None:
+        controller.submit(lambda _device, _ctx: gate.wait(10))
+        real_found(*args)
 
-    monkeypatch.setattr(mfkey32, "download_helper", fake_download)
-    monkeypatch.setattr(mfkey32, "helper_asset", lambda *_a: "mfkey_desktop_cli_windows_x86_64.exe")
-    view, store = page.mfkey32, page.ctx.settings
-    HELPER_PATH.set(store, "C:/old/mfkey32v2.exe")
-
-    monkeypatch.setattr(tools_common, "confirm", lambda *_a: False)
-    QTest.mouseClick(view.download_button, Qt.MouseButton.LeftButton)
-    assert calls == [] and not HELPER_CONSENT.get(store)
-
-    monkeypatch.setattr(tools_common, "confirm", lambda *_a: True)
-    QTest.mouseClick(view.download_button, Qt.MouseButton.LeftButton)
-    wait_until(lambda: view.helper_message.text().startswith("mfkey_desktop_cli is ready"))
-    assert calls == [True] and HELPER_CONSENT.get(store)
-    assert HELPER_PATH.get(store) == ""
-    assert not view.download_progress.isVisibleTo(view) and view.download_button.isEnabled()
-
-
-def test_download_failure_is_shown(page: ToolsPage, monkeypatch: pytest.MonkeyPatch) -> None:
-    def broken(**_kw: Any) -> Path:
-        raise mfkey32.HelperError("Could not download mfkey_desktop_cli: offline")
-
-    monkeypatch.setattr(mfkey32, "download_helper", broken)
-    monkeypatch.setattr(mfkey32, "helper_asset", lambda *_a: "mfkey_desktop_cli_windows_x86_64.exe")
-    monkeypatch.setattr(tools_common, "confirm", lambda *_a: True)
-    view = page.mfkey32
-    view._download()
-    wait_until(lambda: view.helper_message.is_error)
-    assert view.helper_message.text() == "Could not download mfkey_desktop_cli: offline"
+    view._on_found = found_while_the_worker_is_busy  # type: ignore[method-assign]
+    try:
+        view.start()
+        wait_until(lambda: view.stage_label.text() == "Saving new keys to the Flipper...")
+        view.stop()
+        assert not view.running and view.message.text() == "Stopped. You can start again later."
+    finally:
+        gate.set()
+    after = controller.submit(lambda _device, _ctx: None)  # the worker is past the save that was taken back
+    wait_until(lambda: after.done)
+    QTest.qWait(100)
+    assert USER_DICT_PATH not in fake.fs and view.result is None and not view.results_card.isVisibleTo(view)

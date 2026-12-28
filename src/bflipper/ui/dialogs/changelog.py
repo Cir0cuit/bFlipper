@@ -36,9 +36,9 @@ class ChangelogDialog(QDialog):
         self.resize(620, 560)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 16, 20, 16)
-        layout.addWidget(label(title, "subtitle", wrap=True))
+        layout.addWidget(label(title, "subtitle", wrap=True, plain=True))
         if subtitle:
-            layout.addWidget(label(subtitle, "muted", wrap=True))
+            layout.addWidget(label(subtitle, "muted", wrap=True, plain=True))
         self.browser = RemoteTextBrowser()
         body = format_changelog(text).strip()
         self.browser.setMarkdown(body or _EMPTY)

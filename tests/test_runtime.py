@@ -164,11 +164,36 @@ def test_build_arch() -> None:
     assert runtime.build_arch() == runtime.build_arch(platform=sys.platform)
 
 
+def test_build_arch_on_linux_is_that_of_the_program_not_of_the_kernel(monkeypatch: pytest.MonkeyPatch) -> None:
+    """32-bit Raspberry Pi OS runs on a 64-bit kernel; an x86_64 build may run under an emulator on ARM."""
+    monkeypatch.setattr(runtime._platform, "machine", lambda: "aarch64")
+    read = runtime._linux_build_machine
+    for triplet, arch, name in (
+        ("aarch64-linux-gnu", "arm64", "bFlipper-1.2.3-aarch64.AppImage"),
+        ("arm-linux-gnueabihf", "arm", None),
+        ("x86_64-linux-gnu", "x86_64", "bFlipper-1.2.3-x86_64.AppImage"),
+        ("i386-linux-gnu", "x86", None),
+        ("", "arm64", "bFlipper-1.2.3-aarch64.AppImage"),  # it does not say: the kernel's answer
+    ):
+        monkeypatch.setattr(runtime, "_linux_build_machine", lambda triplet=triplet: read(triplet))
+        found = runtime.build_arch(platform="linux")
+        assert found == arch and runtime.asset_name("1.2.3", InstallKind.APPIMAGE, found) == name, triplet
+    monkeypatch.setattr(runtime, "_linux_build_machine", lambda: "x86_64")
+    assert runtime.build_arch(platform="darwin") == "arm64"  # asked on Linux only
+
+
+@linux_only
+def test_the_interpreter_names_the_processor_of_its_own_file() -> None:
+    machine = int.from_bytes(Path(sys.executable).resolve().read_bytes()[18:20], sys.byteorder)
+    assert machine == {"x86_64": 62, "arm64": 183, "arm": 40, "x86": 3}.get(runtime.build_arch(), machine)
+
+
 def test_asset_names() -> None:
     names = {
         (InstallKind.WINDOWS_INSTALLER, "x86_64"): "bFlipper-1.2.3-windows-setup.exe",
         (InstallKind.WINDOWS_PORTABLE, "x86_64"): "bFlipper-1.2.3-windows-portable.zip",
         (InstallKind.APPIMAGE, "x86_64"): "bFlipper-1.2.3-x86_64.AppImage",
+        (InstallKind.APPIMAGE, "arm64"): "bFlipper-1.2.3-aarch64.AppImage",
         (InstallKind.MACOS_APP, "arm64"): "bFlipper-1.2.3-macos-arm64.dmg",
         (InstallKind.MACOS_APP, "x86_64"): "bFlipper-1.2.3-macos-x86_64.dmg",
     }
@@ -179,7 +204,7 @@ def test_asset_names() -> None:
         assert runtime.asset_name("1.2.3", InstallKind.SOURCE, arch) is None
         assert runtime.asset_name("1.2.3", InstallKind.FOLDER, arch) is None
     assert runtime.asset_name("1.2.3", InstallKind.WINDOWS_INSTALLER, "arm64") is None
-    assert runtime.asset_name("1.2.3", InstallKind.APPIMAGE, "arm64") is None
+    assert runtime.asset_name("1.2.3", InstallKind.APPIMAGE, "arm") is None
     assert runtime.asset_name("1.2.3", InstallKind.APPIMAGE, "riscv64") is None
     assert runtime.asset_name("1.2.3") is None  # this test run is a source run
 
@@ -238,6 +263,31 @@ def test_frozen_folder(frozen: Path) -> None:
 
 
 # ---------------------------------------------------------------------------------------------- command line
+
+
+def test_link_arguments_name_files_for_a_copy_in_another_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "keys").mkdir()
+    (tmp_path / "keys" / "Garage.sub").write_bytes(b"")
+    (tmp_path / "-Gate.sub").write_bytes(b"")
+    monkeypatch.chdir(tmp_path)
+    found = runtime.link_arguments(["keys/Garage.sub", "keys/../-Gate.sub"])
+    monkeypatch.chdir("/")
+    assert [Path(item) for item in found] == [tmp_path / "keys" / "Garage.sub", tmp_path / "-Gate.sub"]
+    assert all(Path(item).is_file() for item in found)
+    # Everything else is handed over as it was typed.
+    whole = str(tmp_path / "keys" / "Garage.sub")
+    others = [whole, "Gone.sub", "keys", "flipperkey:/s?x", "https://flpr.app/s#path=a", "file:///tmp/a.sub", ""]
+    assert runtime.link_arguments(others) == others
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="':' is not allowed in a file name")
+def test_a_link_stays_a_link_when_a_file_has_its_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    Path("flipperkey:x.sub").write_bytes(b"")
+    Path("C:x.sub").write_bytes(b"")  # one letter is a Windows drive, not a scheme
+    assert runtime.link_arguments(["flipperkey:x.sub", "C:x.sub"]) == ["flipperkey:x.sub", str(tmp_path / "C:x.sub")]
 
 
 def test_link_arguments() -> None:

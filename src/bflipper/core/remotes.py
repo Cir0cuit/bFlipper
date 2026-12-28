@@ -18,7 +18,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from bflipper.core.emulate import start_app
+from bflipper.core.emulate import app_error_text, start_app
 from bflipper.core.worker import ProgressFn
 from bflipper.flipper.device import FlipperDevice
 from bflipper.flipper.errors import FlipperError, RpcError
@@ -416,7 +416,9 @@ class IrEmitter:
 
     A tap is :meth:`tap`. A held button is :meth:`press` when the finger goes down and
     :meth:`release` when it comes up (two device jobs; submit the release with ``urgent=True``).
-    The Infrared app loads one file per start (critic F8), so every press starts the app afresh.
+    The app stays open with its file afterwards, so the next signal from it goes out at once; the
+    Infrared app loads one file per start (critic F8), so another file starts it afresh. Close it
+    with ``device.close_idle_app()`` when the screen is left or no signal was sent for a while.
     Use one emitter per screen; it is not thread-safe, the device worker serialises it.
     """
 
@@ -432,7 +434,7 @@ class IrEmitter:
     def tap(
         self, device: FlipperDevice, path: str, index: int, *, name: str = "", api: tuple[int, int] | None = None
     ) -> None:
-        """Send one signal: press-release (protobuf 0.25+) or press, wait 0.5 s, release."""
+        """Send one signal: press-release (protobuf 0.25+; answered when it is out) or press, wait 0.5 s, release."""
         self.press(device, path, index, name=name, api=api, once=True)
         self.release(device)
 
@@ -454,40 +456,60 @@ class IrEmitter:
 
         Raises:
             FlipperBusy: another app is open on the Flipper.
+            AppMissing: the Infrared app is not on the SD card.
             IrSendError: the Infrared app refused the file or the button.
         """
         if self.active:
             self.release(device)
         version = api if api is not None else device.protobuf_version()
-        self._open_app(device)
-        try:
-            device.app_load_file(path)
-            self._needs_release = self._press_button(device, index, name, version, once)
-        except RpcError as exc:
-            error = self._app_error(device, exc, version)
-            self._exit(device)
-            raise error from exc
-        except BaseException:
-            self._exit(device)
-            raise
-        self._release_at = time.monotonic() + _MIN_SEND_S
+        if not self._press_in_open_app(device, path, index, name, version, once):
+            self._open_app(device)
+            try:
+                device.app_load_file(path)
+                self._needs_release = self._press_button(device, index, name, version, once)
+            except RpcError as exc:
+                error = self._app_error(device, exc, version)
+                self._exit(device)
+                raise error from exc
+            except BaseException:
+                self._exit(device)
+                raise
+        # A press-release is answered when the signal is out.
+        self._release_at = time.perf_counter() + (_MIN_SEND_S if self._needs_release else 0.0)
 
     def release(self, device: FlipperDevice) -> None:
-        """Stop sending (not before 0.5 s after the press) and close the Infrared app."""
+        """Stop sending (not before 0.5 s after the press). The Infrared app stays open for the next signal."""
         if self._release_at is None:
             return
-        wait = self._release_at - time.monotonic()
+        wait = self._release_at - time.perf_counter()
         if wait > 0:
             time.sleep(wait)  # at most 0.5 s; must run even when the job is cancelled
         self._release_at = None
         try:
             if self._needs_release:
-                try:
-                    device.app_button_release()
-                except RpcError as exc:
-                    logger.warning("IR button release failed: %s", exc)
-        finally:
+                device.app_button_release()
+        except RpcError as exc:
+            logger.warning("IR button release failed: %s", exc)
             self._exit(device)
+        except BaseException:
+            self._exit(device)
+            raise
+        else:
+            device.leave_app_open()
+
+    def _press_in_open_app(
+        self, device: FlipperDevice, path: str, index: int, name: str, api: tuple[int, int], once: bool
+    ) -> bool:
+        """Send from the file the app still has open; ``False`` if the app has to start (again)."""
+        if not device.idle_app_has(IR_APP, path):
+            return False
+        try:
+            self._needs_release = self._press_button(device, index, name, api, once)
+        except RpcError as exc:  # closed on the Flipper, or the reason comes from a fresh start
+            logger.info("the open Infrared app did not send (%s), starting it again", exc)
+            self._exit(device)
+            return False
+        return True
 
     def _open_app(self, device: FlipperDevice) -> None:
         """Start the Infrared app in RPC mode, retrying like ``StartEmulateHelperImpl``."""
@@ -523,12 +545,7 @@ class IrEmitter:
         """The app's own error text for ``ERROR_APP_CMD_ERROR`` (``FlipperAppErrorHandlerImpl``)."""
         if exc.status != flipper_pb2.ERROR_APP_CMD_ERROR:
             return exc
-        text = ""
-        if api >= _API_APP_ERROR:
-            try:
-                text = " ".join(device.app_get_error()[1].split())
-            except RpcError as inner:
-                logger.debug("app get error: %s", inner)
+        text = app_error_text(device, exc)[1] if api >= _API_APP_ERROR else ""
         return IrSendError(text or "The Flipper could not send this signal.")
 
     @staticmethod

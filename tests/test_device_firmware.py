@@ -1,15 +1,14 @@
-"""Firmware directories, channels, version comparison and the update offer (critic X2)."""
+"""Firmware directory, channels, version comparison and the update offer (critic X2)."""
 
 from __future__ import annotations
 
+import copy
 from typing import Any
 
 import httpx
 import pytest
 
-from bflipper.core.cloud import firmware
 from bflipper.core.cloud.firmware import (
-    DIRECTORY_URL,
     Channel,
     DirectoryError,
     FirmwareVersion,
@@ -20,7 +19,10 @@ from bflipper.core.cloud.firmware import (
     installed_version,
     is_official,
     parse_directory,
+    uses_region_data,
 )
+from bflipper.flipper.testing import firmware as profiles
+from bflipper.flipper.testing.fake_flipper import FakeFlipper
 
 
 def _files(base: str, version: str) -> list[dict[str, Any]]:
@@ -75,6 +77,7 @@ OFFICIAL_JSON: dict[str, Any] = {
 
 OTHER_JSON: dict[str, Any] = {
     "channels": [
+        {"id": "development", "versions": None},
         {
             "id": "pr503:956/prs",
             "title": "Branch",
@@ -101,14 +104,12 @@ def props(**kw: str) -> dict[str, str]:
     return base
 
 
-# ------------------------------------------------------------------ source and channels
+# ------------------------------------------------------------------ channels and versions
 
 
-def test_only_the_official_source_exists() -> None:
-    assert DIRECTORY_URL == "https://update.flipperzero.one/firmware/directory.json"
-    assert not [name for name in vars(firmware) if name.isupper() and name.endswith("_URL") and name != "DIRECTORY_URL"]
-    for removed in ("SOURCES", "FirmwareSource", "source_for_fork", "OFFICIAL"):
-        assert not hasattr(firmware, removed)
+def test_only_unleashed_ignores_the_region_file() -> None:
+    assert not uses_region_data("Unleashed")
+    assert all(uses_region_data(fork) for fork in ("Official", "Momentum", "RM", "Xtreme", ""))
 
 
 @pytest.mark.parametrize(
@@ -143,9 +144,58 @@ def test_installed_version_official() -> None:
     assert installed_version(props(firmware_branch_name="fake")).channel is Channel.UNKNOWN
 
 
-def test_installed_version_ignores_the_fork() -> None:
-    other = installed_version(props(firmware_origin_fork="Unleashed", firmware_branch_name="unlshd-080"))
-    assert (other.channel, other.version) == (Channel.UNKNOWN, "unlshd-080")
+@pytest.mark.parametrize(
+    ("fork", "branch", "version", "channel", "shown"),
+    [
+        ("Official", "1.5.1", "1.5.1", Channel.RELEASE, "1.5.1"),
+        ("Official", "dev", "unknown", Channel.DEV, "c0ffee12"),
+        ("Official", "feature/x", "unknown", Channel.UNKNOWN, "feature/x"),
+        ("Momentum", "mntm-012", "mntm-012", Channel.RELEASE, "mntm-012"),
+        ("Momentum", "dev", "mntm-dev", Channel.DEV, "c0ffee12"),
+        ("Momentum", "956/prs", "mntm-dev", Channel.UNKNOWN, "956/prs"),
+        ("Unleashed", "release-cfw", "unlshd-098", Channel.RELEASE, "unlshd-098"),
+        ("Unleashed", "release-cfw", "unlshd-098e", Channel.RELEASE, "unlshd-098e"),
+        ("Unleashed", "release-cfw", "unlshd-098c", Channel.RELEASE, "unlshd-098c"),
+        ("Unleashed", "dev-cfw", "1687", Channel.DEV, "c0ffee12"),
+        ("Unleashed", "dev-cfw", "1687e", Channel.DEV, "c0ffee12"),
+        ("Unleashed", "dev", "unknown", Channel.DEV, "c0ffee12"),  # built by hand
+        ("Unleashed", "release-cfw", "", Channel.UNKNOWN, "release-cfw"),
+        ("RM", "420", "rm-420", Channel.UNKNOWN, "rm-420"),
+        # A tag of one project means nothing in the firmware of another.
+        ("RM", "mntm-012", "", Channel.UNKNOWN, "mntm-012"),
+    ],
+)
+def test_installed_version_of_every_build(fork: str, branch: str, version: str, channel: Channel, shown: str) -> None:
+    current = installed_version(
+        props(
+            firmware_origin_fork=fork,
+            firmware_branch_name=branch,
+            firmware_version=version,
+            firmware_commit_hash="c0ffee12",
+        )
+    )
+    assert (current.channel, current.version) == (channel, shown)
+
+
+@pytest.mark.parametrize(
+    ("profile", "text"),
+    [
+        (profiles.OFFICIAL, "Release 1.5.1"),
+        (profiles.MOMENTUM, "Release mntm-012"),
+        (profiles.UNLEASHED, "Release unlshd-098"),
+        (profiles.OFFICIAL_DEV, "Development 7185455f"),
+        (profiles.MOMENTUM_DEV, "Development d3f89dfe"),
+        (profiles.UNLEASHED_DEV, "Development 6fe11d1d"),
+        (profiles.ROGUEMASTER, "Unknown rm-420"),
+    ],
+    ids=lambda value: getattr(value, "id", None),
+)
+def test_installed_version_of_the_simulated_firmwares(profile: profiles.FirmwareProfile, text: str) -> None:
+    fake = FakeFlipper(firmware=profile)
+    fake.shutdown()
+    model = fake.model
+    assert model is not None
+    assert installed_version(dict(model.device_info("."))).text == text
 
 
 def test_text() -> None:
@@ -195,7 +245,7 @@ def test_parse_official_directory() -> None:
     assert dev is not None and dev.version == FirmwareVersion(Channel.DEV, "e459e2d9")
 
 
-def test_parse_skips_unknown_channels_and_zip_only() -> None:
+def test_parse_skips_unknown_empty_and_zip_only_channels() -> None:
     directory = parse_directory(OTHER_JSON)
     assert set(directory.releases) == {Channel.RELEASE}
 
@@ -215,11 +265,25 @@ def test_parse_rejects_garbage(data: Any) -> None:
         parse_directory(data)
 
 
+@pytest.mark.parametrize("url", ["http://u/rel/f7.tgz", "file:///etc/passwd", "https:///f7.tgz", "u/rel/f7.tgz", ""])
+def test_a_package_without_an_https_address_is_left_out(url: str) -> None:
+    data = copy.deepcopy(OFFICIAL_JSON)
+    package = next(f for f in data["channels"][2]["versions"][1]["files"] if f["url"].endswith("1.5.1.tgz"))
+    package["url"] = url
+    assert set(parse_directory(data).releases) == {Channel.RELEASE_CANDIDATE, Channel.DEV}
+
+
+@pytest.mark.parametrize("version", ["", "<b>1.0</b>", "1.0 beta", "x" * 65])
+def test_a_version_that_is_not_a_plain_name_is_left_out(version: str) -> None:
+    data = {"channels": [{"id": "release", "versions": [{"version": version, "files": _files("https://u/r", "1")}]}]}
+    assert parse_directory(data).releases == {}
+
+
 def _client(handler: Any) -> httpx.Client:
     return httpx.Client(transport=httpx.MockTransport(handler))
 
 
-def test_fetch_directory_reads_only_the_official_directory() -> None:
+def test_fetch_directory_reads_the_official_directory() -> None:
     seen: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -278,14 +342,6 @@ def test_unknown_official_build_offers_release() -> None:
     assert check.available and check.release is not None and check.release.channel is Channel.RELEASE
 
 
-@pytest.mark.parametrize("fork", ["Momentum", "Unleashed", "RM", ""])
-def test_other_firmware_gets_no_automatic_offer(fork: str) -> None:
-    current = installed_version(props(firmware_origin_fork=fork, firmware_branch_name="dev", firmware_commit_hash="x"))
-    check = check_update(parse_directory(OFFICIAL_JSON), current, fork=fork, channel=Channel.RELEASE)
-    assert check.other_firmware and not check.should_offer
-    assert check.available and check.release is not None  # still installable on an explicit request
-
-
 def test_channel_without_release() -> None:
     check = check_update(
         parse_directory(OTHER_JSON),
@@ -294,3 +350,56 @@ def test_channel_without_release() -> None:
         channel=Channel.RELEASE_CANDIDATE,
     )
     assert check.release is None and not check.available
+
+
+def _build(fork: str, branch: str, version: str, commit: str = "c0ffee12") -> FirmwareVersion:
+    return installed_version(
+        props(
+            firmware_origin_fork=fork,
+            firmware_branch_name=branch,
+            firmware_version=version,
+            firmware_commit_hash=commit,
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("branch", "version", "commit", "channel", "offered"),
+    [
+        ("1.5.1", "1.5.1", "c0ffee12", Channel.RELEASE, False),
+        ("1.5.0", "1.5.0", "c0ffee12", Channel.RELEASE, True),
+        ("1.5.2", "1.5.2", "c0ffee12", Channel.RELEASE, False),
+        ("1.5.1-rc", "1.5.1-rc", "c0ffee12", Channel.RELEASE_CANDIDATE, False),
+        ("1.5.0-rc", "1.5.0-rc", "c0ffee12", Channel.RELEASE_CANDIDATE, True),
+        ("dev", "unknown", "e459e2d9", Channel.DEV, False),
+        ("dev", "unknown", "c0ffee12", Channel.DEV, True),
+        ("feature/x", "unknown", "c0ffee12", Channel.RELEASE, True),
+    ],
+)
+def test_offer_for_every_official_build(
+    branch: str, version: str, commit: str, channel: Channel, offered: bool
+) -> None:
+    current = _build("Official", branch, version, commit)
+    check = check_update(parse_directory(OFFICIAL_JSON), current, fork="Official")
+    assert check.release is not None and check.release.channel is channel
+    assert not check.other_firmware
+    assert check.available is offered and check.should_offer is offered
+
+
+@pytest.mark.parametrize("channel", [None, Channel.RELEASE, Channel.DEV])
+@pytest.mark.parametrize(
+    ("fork", "branch", "version"),
+    [
+        ("Momentum", "mntm-012", "mntm-012"),
+        ("Momentum", "dev", "mntm-dev"),
+        ("Unleashed", "release-cfw", "unlshd-098"),
+        ("Unleashed", "dev-cfw", "1687"),
+        ("RM", "420", "rm-420"),
+        ("Xtreme", "1.4.0", "1.4.0"),
+        ("", "1.4.0", "1.4.0"),
+    ],
+)
+def test_other_firmware_gets_no_automatic_offer(fork: str, branch: str, version: str, channel: Channel | None) -> None:
+    check = check_update(parse_directory(OFFICIAL_JSON), _build(fork, branch, version), fork=fork, channel=channel)
+    assert check.other_firmware and not check.should_offer
+    assert check.available and check.release is not None  # still installable on an explicit request

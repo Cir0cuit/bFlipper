@@ -10,14 +10,13 @@ from __future__ import annotations
 
 import json
 import logging
-import os
-import tempfile
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
 from pathlib import Path
 from typing import Any
 
+from bflipper.core.keys.atomic import write_atomic
 from bflipper.core.keys.types import FileType, FlipperFilePath
 
 __all__ = [
@@ -31,6 +30,9 @@ __all__ = [
     "combine_key_diffs",
     "compare",
     "compare_favorites",
+    "find_renames",
+    "group_identity",
+    "keep_edited_keys",
     "path_identity",
 ]
 
@@ -75,11 +77,12 @@ class KeyDiff:
 
 
 class UnresolvedConflict(Exception):
-    """Both sides changed the same key to different contents."""
+    """Both sides changed the same keys to different contents: ``paths``, the first one is ``path``."""
 
-    def __init__(self, path: FlipperFilePath) -> None:
-        super().__init__(f"both sides changed {path}")
+    def __init__(self, path: FlipperFilePath, *more: FlipperFilePath) -> None:
         self.path = path
+        self.paths = [path, *more]
+        super().__init__(f"both sides changed {', '.join(str(item) for item in self.paths)}")
 
 
 def path_identity(path: FlipperFilePath) -> str:
@@ -89,6 +92,11 @@ def path_identity(path: FlipperFilePath) -> str:
     applies diffs by this key, never by the exact spelling.
     """
     return path.path_to_key.casefold()
+
+
+def group_identity(path: FlipperFilePath) -> str:
+    """The same for a key and its extra files (``Card.nfc`` and ``Card.shd``), ignoring letter case."""
+    return f"{path.folder}/{path.stem}".casefold()
 
 
 def compare(source: Iterable[KeyWithHash], target: Iterable[KeyWithHash], diff_source: DiffSource) -> list[KeyDiff]:
@@ -150,22 +158,80 @@ def combine_key_diffs(first: list[KeyDiff], second: list[KeyDiff]) -> list[KeyDi
     ========  ======================  ======================  ======================
 
     (*) for ``.shd``/``.irui`` the Flipper side wins, otherwise :class:`UnresolvedConflict` with
-    the path of ``second``. Paths match by :func:`path_identity`.
+    the paths of ``second`` of all conflicts. Paths match by :func:`path_identity`.
     """
     pending: dict[str, KeyDiff] = {}
     for diff in first:
         pending[path_identity(diff.path)] = diff
     result: dict[str, KeyDiff] = {}
+    conflicts: list[FlipperFilePath] = []
     for diff in second:
         ident = path_identity(diff.path)
         other = pending.pop(ident, None)
         if other is None:
             result[ident] = diff
             continue
-        merged = _resolve(other, diff)
+        try:
+            merged = _resolve(other, diff)
+        except UnresolvedConflict as conflict:
+            conflicts.append(conflict.path)
+            continue
         if merged is not None:
             result[ident] = merged
+    if conflicts:
+        raise UnresolvedConflict(*conflicts)
     return [*pending.values(), *result.values()]
+
+
+def keep_edited_keys(
+    first: list[KeyDiff], second: list[KeyDiff], first_items: Iterable[KeyWithHash], second_items: Iterable[KeyWithHash]
+) -> tuple[list[KeyDiff], list[KeyDiff]]:
+    """Let an edit win over a delete for a key as a whole, with its extra files.
+
+    A key deleted on one side while the other side changed the key or one of its extra files
+    becomes an ADD of every file the other side has. File by file the merge would take the
+    unchanged part of the edited key away. ``*_items`` are all files of the two sides.
+    """
+    sides = [list(first), list(second)]
+    items = [list(first_items), list(second_items)]
+    for side, other in ((0, 1), (1, 0)):
+        deleted = {
+            group_identity(d.path)
+            for d in sides[side]
+            if d.action is KeyAction.DELETED and d.path.file_type is FileType.KEY
+        }
+        for diff in list(sides[other]):
+            group = group_identity(diff.path)
+            if diff.action is KeyAction.DELETED or group not in deleted:
+                continue
+            deleted.discard(group)
+            for index in (0, 1):
+                sides[index] = [d for d in sides[index] if group_identity(d.path) != group]
+            sides[other] += [
+                KeyDiff(item, KeyAction.ADD, diff.source) for item in items[other] if group_identity(item.path) == group
+            ]
+    return sides[0], sides[1]
+
+
+def find_renames(changed: list[KeyDiff], unchanged: list[KeyDiff]) -> list[tuple[FlipperFilePath, FlipperFilePath]]:
+    """Keys one side renamed: ``(old, new)`` for each DELETED key whose content is ADDed under one other name.
+
+    ``changed`` are the diffs of the side that may have renamed, ``unchanged`` those of the other
+    side. A key the other side touched too, or a content that more than one file has, is no rename.
+    """
+    touched = {group_identity(diff.path) for diff in unchanged}
+    by_hash: dict[tuple[KeyAction, str], list[FlipperFilePath]] = {}
+    for diff in changed:
+        if diff.path.file_type is FileType.KEY:
+            by_hash.setdefault((diff.action, diff.key.hash), []).append(diff.path)
+    renames = []
+    for (action, digest), old in by_hash.items():
+        new = by_hash.get((KeyAction.ADD, digest), [])
+        if action is not KeyAction.DELETED or len(old) != 1 or len(new) != 1:
+            continue
+        if old[0].folder == new[0].folder and not {group_identity(old[0]), group_identity(new[0])} & touched:
+            renames.append((old[0], new[0]))
+    return renames
 
 
 def apply_changes(source: Iterable[KeyWithHash], diffs: Iterable[KeyDiff]) -> list[KeyWithHash]:
@@ -200,6 +266,10 @@ def _path_from_json(data: Any) -> FlipperFilePath:
     return FlipperFilePath(str(data["folder"]), str(data["name"]))
 
 
+#: Manifest fields the Android app does not know.
+_OWN_FIELDS = ("card_id", "unsynced_folders", "too_large", "bad_names")
+
+
 @dataclass
 class Manifest:
     """State of both sides after the last sync (``LastSyncManifest_v4.json``).
@@ -210,6 +280,11 @@ class Manifest:
         favorites_from_flipper: the Flipper's ``favorites.txt`` after the last sync.
         folder_changes: ``storage_timestamp`` per Flipper folder (``{"nfc": 1732300000}``).
         card_id: the SD card the last sync saw (bFlipper only; ``""`` when unknown).
+        unsynced_folders: folders of the user inside the key folders (``subghz/Home``), whose keys
+            are not synced (bFlipper only, like the next two; kept to be told also by a sync that
+            had nothing to list).
+        too_large: key files on the Flipper that are too large to sync.
+        bad_names: key files on the Flipper whose name this computer cannot store.
     """
 
     keys: list[KeyWithHash] = field(default_factory=list)
@@ -217,6 +292,9 @@ class Manifest:
     favorites_from_flipper: list[FlipperFilePath] = field(default_factory=list)
     folder_changes: dict[str, int] = field(default_factory=dict)
     card_id: str = ""
+    unsynced_folders: list[str] = field(default_factory=list)
+    too_large: list[str] = field(default_factory=list)
+    bad_names: list[str] = field(default_factory=list)
 
     def folder_keys(self, folder: str) -> list[KeyWithHash]:
         """Entries of one folder."""
@@ -226,16 +304,33 @@ class Manifest:
         """Replace every entry of ``folder`` with ``keys``."""
         self.keys = [item for item in self.keys if item.path.folder != folder] + keys
 
+    def replace_notes(
+        self,
+        folder: str,
+        unsynced_folders: list[FlipperFilePath],
+        too_large: list[FlipperFilePath],
+        bad_names: list[FlipperFilePath],
+    ) -> None:
+        """Replace what is noted as not synced in ``folder``."""
+        for name, paths in (
+            ("unsynced_folders", unsynced_folders),
+            ("too_large", too_large),
+            ("bad_names", bad_names),
+        ):
+            others = [item for item in getattr(self, name) if not item.startswith(f"{folder}/")]
+            setattr(self, name, others + sorted(path.path_to_key for path in paths))
+
     def to_json(self) -> dict[str, Any]:
-        """The Android JSON layout (plus ``card_id`` once known)."""
+        """The Android JSON layout, plus bFlipper's own fields that have a value."""
         data: dict[str, Any] = {
             "keys": [{"key_path": item.path.to_json(), "hash": item.hash} for item in self.keys],
             "favorites": [path.to_json() for path in self.favorites],
             "favorites_from_flipper": [path.to_json() for path in self.favorites_from_flipper],
             "folder_changes": {"changes_types": dict(self.folder_changes)},
         }
-        if self.card_id:
-            data["card_id"] = self.card_id
+        for name in _OWN_FIELDS:
+            if getattr(self, name):
+                data[name] = getattr(self, name)
         return data
 
     @classmethod
@@ -259,6 +354,9 @@ class Manifest:
                 favorites_from_flipper=[_path_from_json(item) for item in data.get("favorites_from_flipper") or []],
                 folder_changes={str(name): int(value) for name, value in changes.items()},
                 card_id=str(data.get("card_id") or ""),
+                unsynced_folders=[str(item) for item in data.get("unsynced_folders") or []],
+                too_large=[str(item) for item in data.get("too_large") or []],
+                bad_names=[str(item) for item in data.get("bad_names") or []],
             )
         except (AttributeError, KeyError, TypeError) as exc:
             raise ValueError(f"not a sync manifest: {exc}") from exc
@@ -276,12 +374,4 @@ class Manifest:
 
     def save(self, path: Path) -> None:
         """Write the manifest atomically."""
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(prefix=".manifest-", dir=path.parent)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(self.to_json(), handle, indent=1)
-            os.replace(tmp, path)
-        except BaseException:
-            Path(tmp).unlink(missing_ok=True)
-            raise
+        write_atomic(path, json.dumps(self.to_json(), indent=1).encode("utf-8"))

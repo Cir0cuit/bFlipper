@@ -10,8 +10,8 @@ Run it from the repository root after "uv sync --locked --extra test --extra dev
 
     uv run python scripts/capture_screenshots.py
 
-The text is drawn in Noto Sans, which has to be installed: fonts-noto-core on Debian / Ubuntu,
-google-noto-sans-fonts on Fedora.
+The text is drawn in Noto Sans, which has to be installed: fonts-noto-core and
+fonts-noto-extra (the semibold titles) on Debian / Ubuntu, google-noto-sans-fonts on Fedora.
 """
 
 from __future__ import annotations
@@ -86,7 +86,7 @@ from bflipper.ui.theme import ThemeManager  # noqa: E402
 OUT = ROOT / "docs" / "screenshots"
 #: The window in logical pixels: bFlipper's default width, and tall enough for the whole Device
 #: page. The pictures are twice as large.
-WINDOW = (1100, 910)
+WINDOW = (1100, 950)
 FONT = "Noto Sans"
 FONT_POINTS = 10
 #: A picture larger than this is reported.
@@ -484,7 +484,7 @@ class Session:
         device_update.http_client = lambda: firmware
 
         def opener(_target: SavedDevice) -> FlipperDevice:
-            return FlipperDevice.open(PORT, serial_factory=lambda _port: self.fake, stream_screen=False)
+            return FlipperDevice.open(PORT, serial_factory=self.fake.open_port, stream_screen=False)
 
         self.settings = SettingsStore()
         self.theme = ThemeManager(app, "dark")

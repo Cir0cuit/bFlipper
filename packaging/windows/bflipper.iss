@@ -16,6 +16,8 @@
 ; has quit, 2 when it is busy (a firmware update, for example) and 1 when it gave no answer.
 ; On 2, Setup and Uninstall end and say that bFlipper is busy; they never advise to end a
 ; bFlipper that just refused to be closed.
+; bflipper-cli.exe, the command line, holds the same mutex while a command runs and cannot be
+; asked: Setup waits for a short command, and says that bFlipper is running during a long one.
 ; After the install bFlipper is started with "--after-update", which makes it wait for Setup
 ; to end instead of refusing to start while Setup runs.
 
@@ -87,8 +89,8 @@ ChangesAssociations=yes
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Messages]
-SetupAppRunningError=%1 is still running. It may be hidden in the notification area: right-click its icon there and choose Quit. If there is no icon, end bFlipper.exe in Task Manager.%n%nThen click OK to continue, or Cancel to exit.
-UninstallAppRunningError=%1 is still running. It may be hidden in the notification area: right-click its icon there and choose Quit. If there is no icon, end bFlipper.exe in Task Manager.%n%nThen click OK to continue, or Cancel to exit.
+SetupAppRunningError=%1 is still running. It may be hidden in the notification area: right-click its icon there and choose Quit. If there is no icon, end bFlipper.exe in Task Manager. A bflipper-cli command that runs counts as well: wait until it has finished.%n%nThen click OK to continue, or Cancel to exit.
+UninstallAppRunningError=%1 is still running. It may be hidden in the notification area: right-click its icon there and choose Quit. If there is no icon, end bFlipper.exe in Task Manager. A bflipper-cli command that runs counts as well: wait until it has finished.%n%nThen click OK to continue, or Cancel to exit.
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Shortcuts:"

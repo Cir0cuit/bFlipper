@@ -6,12 +6,12 @@ GitHub is a mocked ``httpx`` transport; nothing is downloaded, started or opened
 from __future__ import annotations
 
 import threading
-import time
 from collections.abc import Callable, Iterator
 from typing import Any
 
 import httpx
 import pytest
+from helpers import wait_until
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QCheckBox, QProgressBar, QPushButton
@@ -81,16 +81,6 @@ class GitHub:
         if self.gate is not None:
             assert self.gate.wait(10)
         return self.answer() if callable(self.answer) else self.answer
-
-
-def wait_until(predicate: Callable[[], Any], timeout: float = 10.0) -> None:
-    """Process Qt events until ``predicate()`` is true."""
-    deadline = time.monotonic() + timeout
-    while not predicate():
-        if time.monotonic() > deadline:
-            raise AssertionError("condition not met in time")
-        QApplication.processEvents()
-        time.sleep(0.005)
 
 
 def click(button: QPushButton) -> None:

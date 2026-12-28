@@ -167,11 +167,11 @@ def test_make_share_link_prefers_the_short_link() -> None:
         ("https://flpr.app/o/mfkey32", deeplink.OpenMfKey32()),
         ("https://dev.flpr.app/o/update", deeplink.OpenUpdate()),
         ("https://lab.flipper.net/apps/nfc_magic", deeplink.OpenApp("nfc_magic")),
-        (
-            "https://lab.flipper.net/?url=https%3A%2F%2Fexample.org%2Fx.tgz&channel=release&version=1.5.1",
-            deeplink.WebUpdate("https://example.org/x.tgz", "release 1.5.1"),
-        ),
-        ("https://my.flipp.dev/?url=https://e.org/f.tgz", deeplink.WebUpdate("https://e.org/f.tgz", " ")),
+        ("https://lab.flipper.net/apps/nfc_magic?url=https://e.org/f.tgz", deeplink.OpenApp("nfc_magic")),
+        # links of the firmware web updaters: bFlipper installs no firmware from a link
+        ("https://lab.flipper.net/?url=https%3A%2F%2Fexample.org%2Fx.tgz&channel=release&version=1.5.1", None),
+        ("https://my.flipp.dev/?url=https://e.org/f.tgz", None),
+        ("flipperkey:?https%3A%2F%2Flab.flipper.net%2F%3Furl%3Dhttps%3A%2F%2Fe.org%2Ff.tgz", None),
         ("https://lab.flipper.net/apps", None),
         ("https://flpr.app/other", None),
         ("https://example.com/s#path=nfc/a.nfc&UID=1", None),

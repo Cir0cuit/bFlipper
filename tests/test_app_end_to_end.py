@@ -1,63 +1,37 @@
 """The whole window on the fake Flipper: every page, one user session from connect to quit.
 
-The catalog, the remotes library and the Mfkey32 helper are mocked; nothing leaves the machine
+The catalog, the remotes library and the firmware server are mocked; nothing leaves the machine
 and nothing is transmitted.
 """
 
 from __future__ import annotations
 
-import sys
 import threading
-import time
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-import httpx
 import pytest
-from helpers import USB
+from helpers import USB, wait_until
 from PySide6.QtWidgets import QApplication
+from test_tools_mfkey32 import REAL_A
 from test_ui_apps import FAP
-from test_ui_apps import Server as CatalogServer
-from test_ui_tools import HELPER_SCRIPT, LINE_A, put_reader_data
-from test_ui_tools_remotes import Library
-from test_ui_tools_support import mock_api
+from test_ui_tools import put_reader_data
 
-import bflipper.ui.pages.apps as apps_page
-from bflipper.core import mfkey32
-from bflipper.core.cloud.catalog import PROD_HOST, CatalogClient
 from bflipper.core.connection import ConnectionState
 from bflipper.core.keys import KeyType
-from bflipper.core.mfkey32 import USER_DICT_PATH, Helper
+from bflipper.core.mfkey32 import USER_DICT_PATH
 from bflipper.core.qt_bridge import DeviceController, NetPool
 from bflipper.core.settings import SettingsStore
 from bflipper.ui.main_window import MainWindow
-from bflipper.ui.pages import Page, device_common, tools_common, tools_remotes
+from bflipper.ui.pages import Page, device_common, tools_common
 from bflipper.ui.theme import ThemeManager
-
-
-def wait_until(predicate: Callable[[], object], timeout: float = 30.0) -> None:
-    """Process Qt events until ``predicate()`` is true (short sleeps keep the worker fast)."""
-    app = QApplication.instance()
-    assert app is not None
-    deadline = time.monotonic() + timeout
-    while not predicate():
-        if time.monotonic() > deadline:
-            raise AssertionError("condition not met in time")
-        app.processEvents()
-        time.sleep(0.005)
 
 
 @pytest.fixture
 def window(
-    qapp: QApplication, fake_opener: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    qapp: QApplication, fake_opener: Any, monkeypatch: pytest.MonkeyPatch, mocked_web: None
 ) -> Iterator[MainWindow]:
-    catalog = httpx.Client(transport=httpx.MockTransport(CatalogServer()))
-    monkeypatch.setattr(apps_page, "make_catalog", lambda _dev: CatalogClient(PROD_HOST, client=catalog))
-    monkeypatch.setattr(tools_remotes, "default_api", lambda: mock_api(Library()))
-    script = tmp_path / "mfkey32v2.py"
-    script.write_text(HELPER_SCRIPT)
-    monkeypatch.setattr(mfkey32, "configured_helper", lambda _store: Helper("mfkey32v2", (sys.executable, str(script))))
     monkeypatch.setattr(device_common, "confirm", lambda *_a: True)
     monkeypatch.setattr(tools_common, "confirm", lambda *_a: True)
 
@@ -70,6 +44,7 @@ def window(
     yield win
     win.quit_app()
     controller.wait_stopped()
+    win.deleteLater()
 
 
 def page(window: MainWindow, section: str) -> Any:
@@ -129,8 +104,8 @@ def test_one_session_across_every_page(window: MainWindow, fake: Any, tmp_path: 
     row.action_area.main_button.click()
     wait_until(lambda: fake.fs.get("/ext/apps/Games/snake.fap") == FAP)
 
-    # Tools: an Mfkey32 link opens the tool; the fake helper finds a key.
-    put_reader_data(fake, LINE_A)
+    # Tools: an Mfkey32 link opens the tool, which calculates the key of the reader.
+    put_reader_data(fake, REAL_A)
     assert window.open_link("https://flpr.app/o/mfkey32")
     tools = window.current_page
     assert tools is not None and tools.section == "tools"

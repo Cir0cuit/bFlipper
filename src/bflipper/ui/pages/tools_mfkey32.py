@@ -4,13 +4,14 @@ Port of the Android ``nfc/mfkey32`` screen (MIT). The flow is three steps, so th
 is free while keys are calculated (see :mod:`bflipper.core.mfkey32`):
 
 1. device job: download the nonce log and both dictionaries;
-2. background thread: run the helper program for every nonce;
+2. background thread: calculate the key of every nonce;
 3. device job: append new keys to the user dictionary.
 
 Each state has Android's picture: the Flipper mockup with the NFC reader, "no SD" or "dead"
 screen for the errors, ``pic_update_successfull`` or the shrug when done, and the key or download
-icon beside the progress. Like Android, the reader data is deleted once the keys are saved,
-unless the user unticks "Delete the reader data after saving" (remembered).
+icon beside the progress. Like Android, the reader data is deleted when a calculation has ended
+and its new keys are saved, also when it found no new key, unless the user unticks "Delete the
+reader data after the calculation" (remembered). A run that was stopped or failed keeps it.
 """
 
 from __future__ import annotations
@@ -18,11 +19,10 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Callable
-from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QPoint, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QFontDatabase, QGuiApplication, QKeySequence, QShortcut
+from PySide6.QtGui import QBrush, QColor, QFontDatabase, QGuiApplication, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -43,17 +43,20 @@ from PySide6.QtWidgets import (
 
 from bflipper.core import mfkey32
 from bflipper.core.connection import Status
-from bflipper.core.mfkey32 import HELPER_CONSENT, HELPER_NOTICE, HELPER_PATH, KeySource, Mfkey32Result, ReaderData
+from bflipper.core.device_service import DeviceJob
+from bflipper.core.mfkey32 import KeySource, Mfkey32Result, ReaderData
 from bflipper.core.qt_bridge import error_text
 from bflipper.core.settings import Option
 from bflipper.core.worker import Job, JobContext
 from bflipper.flipper.device import FlipperDevice
 from bflipper.flipper.errors import FlipperCancelled
 from bflipper.resources import MockupScreen
+from bflipper.ui import shortcuts
 from bflipper.ui.pages import tools_common
 from bflipper.ui.pages._base import AppContext
 from bflipper.ui.theme import Colors
 from bflipper.ui.widgets.flipper_mockup import FlipperMockup
+from bflipper.ui.widgets.flow import FlowLayout
 from bflipper.ui.widgets.layout import card, label
 
 __all__ = ["Mfkey32View"]
@@ -61,7 +64,7 @@ __all__ = ["Mfkey32View"]
 logger = logging.getLogger(__name__)
 
 DELETE_AFTER: Option[bool] = Option("tools", "mfkey32_delete_log", True)
-"""Delete the reader data once the keys are saved (Android always does)."""
+"""Delete the reader data when a calculation has ended and its new keys are saved (Android always does)."""
 
 TITLE = "Mfkey32 (Extract MF Keys)"
 INTRO = (
@@ -82,15 +85,11 @@ CONNECT_STEPS = (
 )
 _READING = "Downloading reader data from the Flipper..."
 _KEY_B = {False: "#2F6FD6", True: "#589DFF"}  # Android nfcCardKeyBColor, darker on light surfaces
-_CLI_CONSENT = (
-    "bFlipper runs mfkey_desktop_cli (phntm-lab, GPL-3.0) as a separate program and accepts its "
-    "disclaimer for you. Use it only on cards and readers you own or may test."
-)
 _SOURCE_TEXT = {KeySource.FLIPPER: "Found in Flipper dictionary", KeySource.USER: "Found in user dictionary"}
 
 
 class Mfkey32View(QWidget):
-    """Helper setup, the calculation with progress, and the found keys.
+    """The calculation with progress, and the found keys.
 
     Signals:
         back(): the user wants to leave the screen.
@@ -105,7 +104,6 @@ class Mfkey32View(QWidget):
         self.ctx = ctx
         self._job: Job[Any] | None = None
         self._cancel: threading.Event | None = None
-        self._download_cancel: threading.Event | None = None
         self._stage = ""
         self._waiting_stage: str | None = None  # own text of a device stage that has not reported progress yet
         self._deleting = False  # a "delete reader data" job is on its way
@@ -118,44 +116,15 @@ class Mfkey32View(QWidget):
         row, _title, _step = tools_common.header(TITLE, self._leave)
         layout.addWidget(row)
         layout.addWidget(label(INTRO, "muted", wrap=True))
-        layout.addWidget(self._build_helper_card())
         layout.addWidget(self._build_run_card())
         layout.addWidget(self._build_results_card())
         layout.addStretch(1)
 
         ctx.controller.state_changed.connect(self._on_status)
         ctx.controller.exclusive_changed.connect(self._on_exclusive)
-        self.refresh_helper()
         self._on_status(ctx.controller.status)
 
     # ------------------------------------------------------------------ building
-
-    def _build_helper_card(self) -> QWidget:
-        frame, inner = card()
-        inner.addWidget(label("Key helper", "subtitle"))
-        self.helper_status = label("", "muted", wrap=True)
-        self.helper_status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        inner.addWidget(self.helper_status)
-        buttons = QHBoxLayout()
-        self.download_button = QPushButton("Download mfkey_desktop_cli")
-        self.download_button.clicked.connect(self._download)
-        self.choose_button = QPushButton("Choose program...")
-        self.choose_button.clicked.connect(self._choose)
-        self.reset_button = QPushButton("Use downloaded")
-        self.reset_button.clicked.connect(self._use_downloaded)
-        self.cancel_download_button = QPushButton("Cancel")
-        self.cancel_download_button.clicked.connect(self._cancel_download)
-        for button in (self.download_button, self.choose_button, self.reset_button, self.cancel_download_button):
-            buttons.addWidget(button)
-        buttons.addStretch(1)
-        inner.addLayout(buttons)
-        self.download_progress = QProgressBar()
-        self.download_progress.setVisible(False)
-        inner.addWidget(self.download_progress)
-        self.helper_message = tools_common.MessageLabel(self.ctx.theme)
-        inner.addWidget(self.helper_message)
-        self.cancel_download_button.setVisible(False)
-        return frame
 
     def _build_run_card(self) -> QWidget:
         frame, inner = card()
@@ -210,7 +179,8 @@ class Mfkey32View(QWidget):
         texts.addStretch(1)
         top.addWidget(texts_box, 1)
         inner.addLayout(top)
-        buttons = QHBoxLayout()
+        row = QWidget()
+        buttons = FlowLayout(row, last_right=True)  # wraps in a small window
         self.start_button = QPushButton("Start")
         self.start_button.setProperty("primary", True)
         self.start_button.clicked.connect(self.start)
@@ -224,15 +194,16 @@ class Mfkey32View(QWidget):
         self.delete_button.clicked.connect(self._ask_delete)
         for button in (self.start_button, self.stop_button, self.connect_button, self.delete_button):
             buttons.addWidget(button)
-        buttons.addStretch(1)
-        self.delete_after = QCheckBox("Delete the reader data after saving the keys")
+        self.delete_after = QCheckBox("Delete the reader data after the calculation")
         self.delete_after.setToolTip(
-            "Like the Flipper mobile app: the collected nonces are not needed once keys are saved"
+            "Like the Flipper mobile app: the collected nonces are not needed once their keys are calculated. "
+            "They stay on the Flipper when you stop the calculation or when it fails."
         )
         self.delete_after.setChecked(DELETE_AFTER.get(self.ctx.settings))
         self.delete_after.toggled.connect(lambda on: DELETE_AFTER.set(self.ctx.settings, on))
+        self.delete_after.setMinimumHeight(self.delete_button.sizeHint().height())  # on one line with the buttons
         buttons.addWidget(self.delete_after)
-        inner.addLayout(buttons)
+        inner.addWidget(row)
         return frame
 
     def _show_state(
@@ -273,7 +244,8 @@ class Mfkey32View(QWidget):
         self.tabs.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
         inner.addWidget(self.tabs)
         done = QHBoxLayout()
-        done.addWidget(label("Right-click a key or press Ctrl+C to copy it.", "muted"), 1)
+        copy_text = f"Right-click a key or press {shortcuts.key_texts('tools.copy')[0]} to copy it."
+        done.addWidget(label(copy_text, "muted"), 1)
         self.done_button = QPushButton("Done")
         self.done_button.setProperty("primary", True)
         self.done_button.clicked.connect(self._done)
@@ -293,7 +265,7 @@ class Mfkey32View(QWidget):
         tree.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         tree.customContextMenuRequested.connect(lambda point, t=tree: self._key_menu(t, point))
-        copy = QShortcut(QKeySequence.StandardKey.Copy, tree)
+        copy = QShortcut(shortcuts.first("tools.copy"), tree)
         copy.setContext(Qt.ShortcutContext.WidgetShortcut)
         copy.activated.connect(lambda t=tree: self.copy_keys(t))
         return tree
@@ -432,106 +404,16 @@ class Mfkey32View(QWidget):
         if self._notice_action is not None:
             self._notice_action()
 
-    def refresh_helper(self) -> None:
-        """Show which helper program is used and enable the matching buttons."""
-        store = self.ctx.settings
-        helper = mfkey32.configured_helper(store)
-        custom = HELPER_PATH.get(store)
-        downloaded = mfkey32.downloaded_helper()
-        if helper is not None:
-            source = "your program" if custom else f"downloaded {mfkey32.HELPER_VERSION}"
-            text = f"Using {Path(helper.command[0]).name} ({source})."
-        elif custom and not Path(custom).is_file():
-            text = f"The program was not found: {custom}"
-        elif downloaded is not None or (custom and mfkey32.helper_kind(custom) == "mfkey_desktop_cli"):
-            text = "Agree to the notice to use mfkey_desktop_cli. Click Download to see it."
-        else:
-            text = "No key helper yet. Download mfkey_desktop_cli or choose a mfkey32v2 program."
-        self.helper_status.setText(text)
-        downloading = self._download_cancel is not None
-        has_build = mfkey32.helper_asset() is not None
-        self.download_button.setEnabled(has_build and not downloading)
-        self.download_button.setToolTip("" if has_build else "There is no download for this computer.")
-        self.download_button.setText("Download again" if downloaded is not None else "Download mfkey_desktop_cli")
-        self.choose_button.setEnabled(not downloading)
-        self.reset_button.setVisible(bool(custom) and downloaded is not None)
-        self.cancel_download_button.setVisible(downloading)
-
     def _leave(self) -> None:
         if self.running and not self._ask_stop():
             return
         self.back.emit()
-
-    # ------------------------------------------------------------------ helper setup
-
-    def _download(self) -> None:
-        if not tools_common.confirm(self, "Download mfkey_desktop_cli?", HELPER_NOTICE, "Agree and download"):
-            return
-        HELPER_CONSENT.set(self.ctx.settings, True)
-        cancel = threading.Event()
-        self._download_cancel = cancel
-        self.download_progress.setRange(0, 0)
-        self.download_progress.setVisible(True)
-        self.helper_message.show_info("Downloading mfkey_desktop_cli...")
-        progress = tools_common.gui_progress(self, self.ctx.net.gui, self._on_download_progress)
-        self.ctx.net.submit(
-            lambda: mfkey32.download_helper(consent=True, progress=progress, cancel_event=cancel),
-            self._on_downloaded,
-            self._on_download_failed,
-            owner=self,
-        )
-        self.refresh_helper()
-
-    def _on_download_progress(self, done: int, total: int) -> None:
-        self.download_progress.setRange(0, max(total, 1))
-        self.download_progress.setValue(done)
-
-    def _on_downloaded(self, path: Path) -> None:
-        HELPER_PATH.set(self.ctx.settings, "")
-        self._download_done()
-        self.helper_message.show_info(f"mfkey_desktop_cli is ready ({path.name}).")
-
-    def _on_download_failed(self, exc: BaseException) -> None:
-        self._download_done()
-        if isinstance(exc, FlipperCancelled):
-            self.helper_message.show_info("Download cancelled.")
-        else:
-            self.helper_message.show_error(error_text(exc))
-
-    def _download_done(self) -> None:
-        self._download_cancel = None
-        self.download_progress.setVisible(False)
-        self.refresh_helper()
-
-    def _cancel_download(self) -> None:
-        if self._download_cancel is not None:
-            self._download_cancel.set()
-
-    def _choose(self) -> None:
-        path = tools_common.pick_file(self, "Choose a key recovery program")
-        if not path:
-            return
-        if mfkey32.helper_kind(path) == "mfkey_desktop_cli" and not HELPER_CONSENT.get(self.ctx.settings):
-            if not tools_common.confirm(self, "Use mfkey_desktop_cli?", _CLI_CONSENT, "Agree"):
-                return
-            HELPER_CONSENT.set(self.ctx.settings, True)
-        HELPER_PATH.set(self.ctx.settings, path)
-        self.helper_message.clear_message()
-        self.refresh_helper()
-
-    def _use_downloaded(self) -> None:
-        HELPER_PATH.set(self.ctx.settings, "")
-        self.refresh_helper()
 
     # ------------------------------------------------------------------ calculation
 
     def start(self) -> None:
         """Read the reader data, calculate the keys and save the new ones."""
         if self.running:
-            return
-        helper = mfkey32.configured_helper(self.ctx.settings)
-        if helper is None:
-            self.message.show_error("Set up the key helper first.")
             return
         if not self.ctx.controller.status.is_connected:
             self._on_status(self.ctx.controller.status)  # Start is off then; the notice says why
@@ -548,12 +430,26 @@ class Mfkey32View(QWidget):
         def read(device: FlipperDevice, ctx: JobContext) -> ReaderData:
             return mfkey32.read_reader_data(device, progress=ctx)
 
-        self._job = self.ctx.controller.submit(
-            read, lambda data: self._on_data(data, helper), self._on_failed, self._on_progress, owner=self
-        )
+        self._submit(read, self._on_data, self._on_failed)
 
-    def _on_data(self, data: ReaderData, helper: mfkey32.Helper) -> None:
-        self._job = None
+    def _submit(
+        self, fn: DeviceJob[Any], on_done: Callable[[Any], None], on_error: Callable[[BaseException], None]
+    ) -> None:
+        """Start a device job of the run. The answer of a job that :meth:`stop` took back is dropped."""
+        job: Job[Any]
+
+        def done(result: Any) -> None:
+            if self._job is job:
+                self._job = None
+                on_done(result)
+
+        def failed(exc: BaseException) -> None:
+            if self._job is job:
+                on_error(exc)
+
+        job = self._job = self.ctx.controller.submit(fn, done, failed, self._on_progress, owner=self)
+
+    def _on_data(self, data: ReaderData) -> None:
         if not data.nonces:
             self._finish()
             self.message.show_error("The reader data has no complete nonces. Collect them again on the Flipper.")
@@ -566,8 +462,9 @@ class Mfkey32View(QWidget):
         cancel = threading.Event()
         self._cancel = cancel
         progress = tools_common.gui_progress(self, self.ctx.net.gui, self._on_progress)
+        known = data.system_keys | data.user_keys
         self.ctx.net.submit(
-            lambda: mfkey32.recover_keys(data.nonces, helper, progress=progress, cancel_event=cancel),
+            lambda: mfkey32.recover_keys(data.nonces, known_keys=known, progress=progress, cancel_event=cancel),
             lambda found: self._on_found(found, data),
             self._on_failed,
             owner=self,
@@ -585,12 +482,9 @@ class Mfkey32View(QWidget):
         def save(device: FlipperDevice, ctx: JobContext) -> list[str]:
             return mfkey32.save_new_keys(device, keys, progress=ctx)
 
-        self._job = self.ctx.controller.submit(
-            save, lambda added: self._show_result(result, added), self._on_save_failed, self._on_progress, owner=self
-        )
+        self._submit(save, lambda added: self._show_result(result, added), self._on_save_failed)
 
     def _show_result(self, result: Mfkey32Result, added: list[str]) -> None:
-        self._job = None
         self.result = result
         self._finish()
         count = len(added)
@@ -689,8 +583,6 @@ class Mfkey32View(QWidget):
         self.start_button.setVisible(False)
         self.stop_button.setVisible(True)
         self.delete_button.setEnabled(False)
-        self.choose_button.setEnabled(False)
-        self.download_button.setEnabled(False)
 
     def _finish(self) -> None:
         self._stage = ""
@@ -703,7 +595,6 @@ class Mfkey32View(QWidget):
         self.percent.setVisible(False)
         self.start_button.setVisible(True)
         self.stop_button.setVisible(False)
-        self.refresh_helper()
         self._on_status(self.ctx.controller.status)
 
     def _ask_stop(self) -> bool:
@@ -717,6 +608,10 @@ class Mfkey32View(QWidget):
     def stop(self) -> None:
         """Cancel the running step (no confirmation)."""
         if self._job is not None:
+            if self._job.withdraw():
+                # It still waits for a sync or another job, and its answer would come after that.
+                self._on_failed(FlipperCancelled("cancelled"))
+                return
             self._job.cancel()
         if self._cancel is not None:
             self._cancel.set()
@@ -756,6 +651,5 @@ class Mfkey32View(QWidget):
         self.message.show_error(f"Could not delete the reader data: {error_text(exc)}")
 
     def shutdown(self) -> None:
-        """Stop a running calculation or download."""
+        """Stop a running calculation."""
         self.stop()
-        self._cancel_download()

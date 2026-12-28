@@ -4,7 +4,7 @@ The release workflow runs it on every build (``packaging/smoke_test.py``), and t
 runs it on a downloaded AppImage before that takes the place of the running one. The report::
 
     {"ok": true, "problems": [], "version": "0.2.0", "frozen": true, "kind": "appimage",
-     "arch": "x86_64", "python": "3.13.17", "pyside6": "6.12.0", "qt": "6.12.0",
+     "arch": "x86_64", "python": "3.13.17", "pyside6": "6.12.1", "qt": "6.12.1",
      "platform": "offscreen", "theme_plugins": [], "resources": 216,
      "packages": {"bleak": "3.1.0"},
      "checks": [{"name": "modules", "ok": true, "required": true, "detail": "118 imported"}]}
@@ -321,11 +321,12 @@ def _no_flipper(_target: object) -> Any:
 
 def _check_window(result: dict[str, Any]) -> str:
     """Build the main window with its pages; it is never shown and no Flipper is looked for."""
-    from bflipper.core.qt_bridge import DeviceController, NetPool
+    from bflipper.core.qt_bridge import DeviceController, GuiCollector, NetPool
     from bflipper.core.settings import SettingsStore
     from bflipper.ui.main_window import MainWindow
     from bflipper.ui.theme import ThemeManager
 
+    collector = GuiCollector()  # as in the program: no worker may end a Qt object
     settings = SettingsStore()
     controller = DeviceController(settings, opener=_no_flipper, battery_interval=0)
     net = NetPool()
@@ -334,11 +335,13 @@ def _check_window(result: dict[str, Any]) -> str:
     except BaseException:
         controller.shutdown(wait=False)
         net.shutdown()
+        collector.stop()
         raise
     pages = len(window.pages)
     window.quit_app()
     stopped = controller.wait_stopped()
     window.deleteLater()
+    collector.stop()
     if not pages:
         raise _Failed("the window has no pages")
     if not stopped:

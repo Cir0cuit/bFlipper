@@ -33,6 +33,7 @@ from typing import Any
 import httpx
 
 from bflipper import __version__
+from bflipper.core.http import SharedClient
 from bflipper.flipper.errors import FlipperCancelled
 
 __all__ = [
@@ -393,7 +394,7 @@ class CatalogClient:
     def __init__(self, host: str = PROD_HOST, *, client: httpx.Client | None = None) -> None:
         self.host = host.rstrip("/")
         self._own_client = client is None
-        self._http = client or httpx.Client(
+        self._http = client or SharedClient(
             timeout=30.0,
             headers={"User-Agent": f"bFlipper/{__version__}"},
             transport=httpx.HTTPTransport(retries=3),

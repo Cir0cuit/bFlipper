@@ -10,6 +10,7 @@ import ast
 import json
 import logging
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -234,6 +235,49 @@ def test_normal_start_reaches_the_application(monkeypatch: pytest.MonkeyPatch, n
     assert entry.main(["bflipper", "--after-update"]) == 7
     assert no_app == [["bflipper", "flipperkey://from-sys-argv"], ["bflipper", "--after-update"]]
     assert waits == [], "no Setup, no wait"
+
+
+def test_cli_option_starts_the_command_line(monkeypatch: pytest.MonkeyPatch, no_app: list[list[str]]) -> None:
+    from bflipper import cli
+
+    calls: list[tuple[list[str], str]] = []
+    monkeypatch.setattr(cli, "main", lambda argv, *, program: calls.append((argv, program)) or 5)
+    monkeypatch.setattr(runtime, "setup_running", lambda: False)
+    monkeypatch.setenv("APPIMAGE", "/home/me/Other.AppImage")
+    assert entry.main(["/usr/bin/bflipper", "--cli", "ls", "--", "-x"]) == 5
+    assert entry.main(["/src/bflipper/__main__.py", "--cli"]) == 5
+    assert calls == [(["ls", "--", "-x"], "bflipper --cli"), ([], "bflipper --cli")]
+    assert entry.main(["bflipper", "link", "--cli"]) == 7, "an option counts only as the first argument"
+
+    calls.clear()
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setenv("APPIMAGE", "/home/me/bFlipper.AppImage")
+    assert entry.main(["/tmp/.mount_x/usr/bin/bFlipper", "--cli", "ls"]) == 5
+    assert calls == [(["ls"], "bFlipper.AppImage --cli")]
+
+
+def test_command_line_program_of_the_windows_build(monkeypatch: pytest.MonkeyPatch, no_app: list[list[str]]) -> None:
+    """``bflipper-cli.exe`` starts the same module as ``bFlipper.exe``."""
+    from bflipper import cli
+
+    calls: list[tuple[list[str], str]] = []
+    monkeypatch.setattr(cli, "main", lambda argv, *, program: calls.append((argv, program)) or 5)
+    monkeypatch.setattr(runtime, "setup_running", lambda: False)
+    monkeypatch.setattr(sys, "executable", "/programs/bflipper-cli.exe")
+    assert entry.main(["x", "ls"]) == 7, "a run from source goes by the option alone"
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    assert entry.main(["x", "--quit"]) == 5
+    assert calls == [(["--quit"], "bflipper-cli")]
+    monkeypatch.setattr(sys, "executable", "/programs/bFlipper.exe")
+    assert entry.main(["x"]) == 7
+
+
+def test_command_line_as_a_process(tmp_path: Path, bflipper_home: Path) -> None:
+    done = run_bflipper(tmp_path, "--cli", "--version")
+    assert (done.returncode, done.stdout, done.stderr) == (0, f"bFlipper {__version__}\n", "")
+    done = run_bflipper(tmp_path, "--cli", "ls", "nowhere")
+    assert done.returncode == 2 and done.stderr.startswith("bflipper --cli: 'nowhere' is not a path")
+    assert not (bflipper_home / "log").exists()
 
 
 # ------------------------------------------------------------------------------------------ --quit
@@ -584,6 +628,7 @@ def test_main_keeps_the_order_the_installer_relies_on() -> None:
         "runtime.lazy_imports_broken()",
         "runtime.appimage_identity()",
         "QApplication([*arguments[:1], *runtime.qt_theme_arguments()])",
+        "GuiCollector(app)",  # before the services start their threads
         "instance.send_to_running(links)",
         "runtime.hold_windows_mutex()",
         "window.show()",
@@ -604,9 +649,12 @@ def test_main_keeps_the_order_the_installer_relies_on() -> None:
 class Window:
     """What ``_quit_request`` and ``_open_links`` use of the main window."""
 
-    def __init__(self, exclusive: str | None = "") -> None:
-        self.controller = types.SimpleNamespace() if exclusive is None else types.SimpleNamespace(exclusive=exclusive)
+    def __init__(self, busy: str = "") -> None:
+        self.busy = busy
         self.events: list[Any] = []
+
+    def busy_reason(self) -> str:
+        return self.busy
 
     def show_window(self) -> None:
         self.events.append("show")
@@ -636,20 +684,18 @@ def test_quit_request_quits_an_idle_app(qapp: Any, qtbot: Any) -> None:
 
 
 @pytest.mark.parametrize(
-    ("exclusive", "swap", "reason"),
+    ("busy", "swap", "reason"),
     [
         ("Updating the firmware", "", "Updating the firmware"),
         ("", "Installing an update", "Installing an update"),
-        (None, "Installing an update", "Installing an update"),  # a controller without the attribute
+        ("Uploading files", "", "Uploading files"),
         ("Updating the firmware", "Installing an update", "Updating the firmware"),
     ],
 )
-def test_quit_request_is_refused_while_busy(
-    qapp: Any, qtbot: Any, exclusive: str | None, swap: str, reason: str
-) -> None:
+def test_quit_request_is_refused_while_busy(qapp: Any, qtbot: Any, busy: str, swap: str, reason: str) -> None:
     from bflipper import app
 
-    window: Any = Window(exclusive)
+    window: Any = Window(busy)
     assert app._quit_request(window, updates(swap)) == reason
     qtbot.wait(20)
     assert window.events == ["show", (f"bFlipper was asked to close but is busy: {reason}.", True)]
@@ -695,29 +741,66 @@ def wait_for(condition: Callable[[], bool], qtbot: Any, process: subprocess.Pope
     assert process.poll() is None, f"bFlipper ended with code {process.returncode} before {what}"
 
 
+#: The real program but for one thing: it does not look at this user's registration for links,
+#: which is outside the folders of the test.
+WITHOUT_LINK_REPAIR = (
+    "from bflipper.core import linkhandler; linkhandler.repair = lambda: False; "
+    "from bflipper.__main__ import main; raise SystemExit(main())"
+)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a test cannot press Ctrl+C for another Windows process")
+@pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM], ids=lambda number: number.name)
+def test_a_signal_quits_in_the_normal_way(
+    qapp: Any, qtbot: Any, tmp_path: Path, bflipper_home: Path, number: signal.Signals
+) -> None:
+    if signal.getsignal(number) is signal.SIG_IGN:
+        pytest.skip("this shell starts programs with the signal ignored, and bFlipper keeps to that")
+    SELF_UPDATE_ON_START.set(SettingsStore(), False)
+    process = subprocess.Popen(  # noqa: S603 - this interpreter and this package
+        [sys.executable, "-c", WITHOUT_LINK_REPAIR],
+        env=child_environment(tmp_path),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        wait_for(lambda: listens(server_name()), qtbot, process, "it listened")
+        qtbot.wait(300)  # start-up is over: only the event loop runs
+        process.send_signal(number)
+        said, _ = process.communicate(timeout=20)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.communicate()
+    assert process.returncode == 0, said
+    log = (bflipper_home / "log" / "bflipper.log").read_text(encoding="utf-8")
+    assert f"{number.name} received, quitting" in log
+    assert "Traceback" not in log and "KeyboardInterrupt" not in said
+    assert SettingsStore().get("window", "geometry"), "the window's place is saved as at every quit"
+
+
+def listens(name: str) -> bool:
+    probe = QLocalSocket()
+    probe.connectToServer(name)
+    connected = probe.waitForConnected(200)
+    probe.abort()
+    return connected
+
+
 def test_start_hand_over_and_quit(qapp: Any, qtbot: Any, tmp_path: Path, bflipper_home: Path) -> None:
     """The real program, without a screen: it starts, takes a second start's links and quits when asked."""
     SELF_UPDATE_ON_START.set(SettingsStore(), False)  # no request to GitHub from a test
     assert SELF_UPDATE_ON_START.get(SettingsStore()) is False
     env = child_environment(tmp_path)
     command = [sys.executable, "-m", "bflipper"]
-    # The copy that stays is the real program but for one thing: it does not look at this
-    # user's registration for links, which is outside the folders of the test.
-    stays = [
-        sys.executable,
-        "-c",
-        "from bflipper.core import linkhandler; linkhandler.repair = lambda: False; "
-        "from bflipper.__main__ import main; raise SystemExit(main())",
-    ]
+    stays = [sys.executable, "-c", WITHOUT_LINK_REPAIR]
     output = tmp_path / "first.txt"
     name = server_name()
 
     def listening() -> bool:
-        probe = QLocalSocket()
-        probe.connectToServer(name)
-        connected = probe.waitForConnected(200)
-        probe.abort()
-        return connected
+        return listens(name)
 
     with output.open("w", encoding="utf-8") as stream:
         first = subprocess.Popen(  # noqa: S603 - this interpreter and this package

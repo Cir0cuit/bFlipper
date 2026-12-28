@@ -96,11 +96,7 @@ class ConnectionIcon(QWidget):
 
     def set_state(self, state: ConnectionState, *, usb: bool = False) -> None:
         """Show ``state``; ``usb`` swaps the Bluetooth glyph for a USB one."""
-        if (
-            state is self._state
-            and usb == self._usb
-            and (self._arrows is not None) == (state in _ANIMATED)
-        ):
+        if state is self._state and usb == self._usb and (self._arrows is not None) == (state in _ANIMATED):
             return
         self._state = state
         self._usb = usb
@@ -136,7 +132,7 @@ class ConnectionIcon(QWidget):
 
 
 class ConnectionStatusWidget(QFrame):
-    """Shows the saved Flipper and its state; offers connect, disconnect, choose and forget.
+    """Shows the saved Flipper and its state; offers connect, try now, disconnect, choose and forget.
 
     Signals:
         choose_requested(): the user wants to pick a Flipper (open the connect dialog).
@@ -173,13 +169,15 @@ class ConnectionStatusWidget(QFrame):
         self._more.setMenu(self._menu)
         self._toggle = QAction(self)
         self._toggle.triggered.connect(self._on_toggle)
+        self._retry = QAction("Try now", self)
+        self._retry.triggered.connect(lambda: controller.connect_device())
         self._find = QAction("Find my Flipper", self)
         self._find.triggered.connect(controller.play_alert)
         self._choose = QAction("Choose another Flipper...", self)
         self._choose.triggered.connect(self.choose_requested)
         self._forget = QAction("Forget this Flipper...", self)
         self._forget.triggered.connect(self.forget)
-        for action in (self._toggle, self._find, self._choose, self._forget):
+        for action in (self._retry, self._toggle, self._find, self._choose, self._forget):
             self._menu.addAction(action)
 
         head = QHBoxLayout()
@@ -260,14 +258,18 @@ class ConnectionStatusWidget(QFrame):
         battery = self._battery if status.is_connected else None
         self.battery.set_battery(battery.level if battery else None, bool(battery and battery.charging))
         # Why it is not connected, what failed at the last attempt, or why the firmware is not supported.
-        self.reason.setText(status.message)
-        self.reason.setVisible(bool(status.message))
+        # Or what keeps other jobs waiting although it is connected.
+        occupied = self._controller.occupied if status.is_connected else ""
+        reason = status.message or (f"Busy with {occupied}." if occupied else "")
+        self.reason.setText(reason)
+        self.reason.setVisible(bool(reason))
         self._state.setToolTip(status.message)
         self._connect.setVisible(device is None)
         self._more.setVisible(device is not None)
+        self._retry.setVisible(connecting)
         self._toggle.setText("Connect" if status.can_connect else "Disconnect")
         self._find.setEnabled(status.is_connected)
         # A firmware update must not be cut off: same rule as the Device page and Settings.
         free = not self._controller.exclusive
-        for action in (self._toggle, self._choose, self._forget):
+        for action in (self._retry, self._toggle, self._choose, self._forget):
             action.setEnabled(free)

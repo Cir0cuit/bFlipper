@@ -35,6 +35,7 @@ from bflipper.core.cloud.catalog import (
     FirmwareNotSupported,
     SortType,
 )
+from bflipper.ui import shortcuts
 from bflipper.ui.pages._base import AppContext
 from bflipper.ui.pages.apps._art import tinted
 from bflipper.ui.pages.apps._dialogs import connect_actions, refresh_actions
@@ -131,7 +132,7 @@ class CatalogView(QWidget):
         layout.setContentsMargins(0, 12, 0, 0)
         layout.setSpacing(10)
         self.search = QLineEdit()
-        self.search.setPlaceholderText("Search by app name or description (Ctrl+F)")
+        self.search.setPlaceholderText(shortcuts.with_keys("Search by app name or description", "apps.search"))
         self.search.setClearButtonEnabled(True)
         self.categories = QListWidget()
         self.categories.setFlow(QListView.Flow.LeftToRight)
@@ -149,7 +150,7 @@ class CatalogView(QWidget):
         saved = str(ctx.settings.get("apps", "sort", SortType.UPDATE_AT_DESC.name))
         self.sort.setCurrentIndex(next((i for i, (s, _) in enumerate(SORTS) if s.name == saved), 0))
         self.refresh_button = QPushButton("Refresh")
-        self.refresh_button.setToolTip("Load the categories and apps again (F5)")
+        self.refresh_button.setToolTip(shortcuts.with_keys("Load the categories and apps again", "apps.refresh"))
         header = QHBoxLayout()
         header.addWidget(self.heading)
         header.addStretch(1)

@@ -10,15 +10,18 @@ leave the details. Opening an app goes on to the remote control, like the Androi
 
 from __future__ import annotations
 
+import functools
+
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QKeySequence, QMouseEvent, QShortcut
+from PySide6.QtGui import QMouseEvent, QShortcut
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QPushButton, QStackedWidget, QTabWidget, QWidget
 
 from bflipper.core import deeplink
 from bflipper.core.cloud.catalog import DEV_HOST, PROD_HOST, AppDetail, AppShort, CatalogClient
 from bflipper.core.qt_bridge import error_text
 from bflipper.core.settings import USE_DEV_CATALOG
-from bflipper.ui.pages._base import AppContext, Page, register_page
+from bflipper.ui import shortcuts
+from bflipper.ui.pages._base import AppContext, Command, Page, register_page
 from bflipper.ui.pages.apps._catalog import CatalogView
 from bflipper.ui.pages.apps._detail import DetailView
 from bflipper.ui.pages.apps._dialogs import flipper_busy
@@ -37,17 +40,6 @@ UNDO_MS = 10_000
 def make_catalog(dev: bool) -> CatalogClient:
     """The catalog client: the development catalog when the debug option asks for it."""
     return CatalogClient(DEV_HOST if dev else PROD_HOST)
-
-
-def show_remote_control(page: QWidget, ctx: AppContext) -> None:
-    """Show the Device page with the remote control (the screen of the Flipper)."""
-    ctx.navigate("device")
-    from bflipper.ui.pages.device import DevicePage  # the Device page module, loaded by the registry
-
-    window = page.window()
-    device = window.findChild(DevicePage) if window is not page else None
-    if device is not None:
-        device.show_remote()
 
 
 @register_page
@@ -96,11 +88,11 @@ class AppsPage(Page):
         layout.addWidget(self.undo_bar)
         layout.addWidget(self.stack, 1)
 
-        for keys, slot in (
-            (QKeySequence(QKeySequence.StandardKey.Find), self.focus_search),
-            (QKeySequence(Qt.Key.Key_F5), self.refresh),
+        for name, slot in (
+            ("apps.search", self.focus_search),
+            ("apps.refresh", self.refresh),
         ):
-            shortcut = QShortcut(keys, self)
+            shortcut = QShortcut(shortcuts.first(name), self)
             shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
             shortcut.activated.connect(slot)
 
@@ -110,7 +102,7 @@ class AppsPage(Page):
         self.detail.back.connect(self.show_lists)
         self.detail.hidden.connect(self._app_hidden)
         self.model.message.connect(ctx.notify)
-        self.model.opened.connect(lambda _uid: show_remote_control(self, ctx))
+        self.model.opened.connect(lambda _uid: ctx.show_remote())
         self.model.open_busy.connect(self._flipper_busy)
         self.model.installed_changed.connect(self._update_tab_title)
         self.model.app_changed.connect(lambda _uid: self._update_tab_title())
@@ -124,6 +116,36 @@ class AppsPage(Page):
         """Cancel queued installs and close the catalog connection."""
         self.model.shutdown()
         self.catalog.close()
+
+    def commands(self) -> list[Command]:
+        """The catalog's search, the installed apps and, once they were read, each of them."""
+        apps = [
+            Command(
+                row.name,
+                functools.partial(self._open_installed, row.uid),
+                kind="App",
+                detail="installed",
+                keywords=row.manifest.path,
+            )
+            for row in self.model.installed_rows()
+            if row.manifest is not None
+        ]
+        return [
+            Command("Search apps", self.focus_search, keywords="catalog install", shortcut="apps.search"),
+            Command("Installed apps", self.show_installed, keywords="update remove uninstall"),
+            *apps,
+        ]
+
+    def _open_installed(self, uid: str) -> None:
+        """Show the details of an installed app, as a click in the Installed tab does."""
+        app = self.model.installed_apps.get(uid)
+        if app is not None:
+            self.show_app(app)
+        else:
+            self.open_uid(uid)
+
+    def busy_reason(self) -> str:
+        return "Installing apps" if self.model.updating() else ""
 
     def show_app(self, app: AppShort) -> None:
         """Show the details of ``app``."""
@@ -198,7 +220,7 @@ class AppsPage(Page):
 
     def _flipper_busy(self, _uid: str) -> None:
         if flipper_busy(self, self.ctx.theme):
-            show_remote_control(self, self.ctx)
+            self.ctx.show_remote()
 
     def _update_tab_title(self) -> None:
         updates = len(self.model.updates()) if self.model.manifests is not None else 0

@@ -43,7 +43,7 @@ from bflipper.ui.widgets.layout import card, label
 
 __all__ = ["KeyEditDialog", "NameField", "ShareDialog"]
 
-_NAME_RULE = "Letters, digits, spaces and !#$%&'()-@^_`{}~ only, up to 21 characters."
+_NAME_RULE = "Letters, digits, spaces and !#$%&'()-@^_`{{}}~ only, up to {limit} characters."
 _UPLOAD_TEXT = (
     "This key is too big for a plain link. bFlipper can encrypt it and upload it to "
     "transfer.flpr.app (Flipper Devices' file service). The key to open it stays in the link. "
@@ -56,18 +56,35 @@ _SHARE_ERRORS = {"no_internet": "No internet connection", "server": "Can't conne
 
 
 class NameField(QLineEdit):
-    """Key name input that drops characters the Flipper does not allow (``FlipperSymbolFilter``)."""
+    """Key name input that drops characters the Flipper does not allow (``FlipperSymbolFilter``).
+
+    A name that is there already is never cut or changed by itself: a key can have a longer name,
+    with other characters, than the Flipper's keyboard can type.
+    """
 
     def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
-        super().__init__(text, parent)
-        self.setMaxLength(MAX_KEY_NAME_LENGTH)
+        super().__init__(parent)
         self.setPlaceholderText("Key name")
-        self.setToolTip(_NAME_RULE)
         self.textEdited.connect(self._filter)
         self.rejected_input = False
+        self.given = ""
+        self.rule = ""
+        self.set_name(text)
+
+    def set_name(self, name: str) -> None:
+        """Start from ``name``: its length and its characters stay allowed while it is edited."""
+        self.given = name
+        self.setMaxLength(max(MAX_KEY_NAME_LENGTH, len(name)))
+        self.rule = _NAME_RULE.format(limit=self.maxLength())
+        self.setToolTip(self.rule)
+        self.setText(name)
+
+    def name(self) -> str:
+        """The name to save: exactly the given one unless the user changed it."""
+        return self.given if self.text() == self.given else self.text().strip()
 
     def _filter(self, text: str) -> None:
-        clean = filter_key_name(text)
+        clean = filter_key_name(text, limit=self.maxLength(), keep=self.given)
         self.rejected_input = clean != text
         if self.rejected_input:
             cursor = max(0, self.cursorPosition() - (len(text) - len(clean)))
@@ -106,7 +123,7 @@ class KeyEditDialog(QDialog):
         self.note.setPlaceholderText("Enter your note")
         self.note.setFixedHeight(110)
         self.note.textChanged.connect(self._limit_note)
-        self.hint = label(_NAME_RULE, "muted", wrap=True)
+        self.hint = label(self.name.rule, "muted", wrap=True)
         self.note_count = label("", "muted")
         self.note_count.setAlignment(Qt.AlignmentFlag.AlignRight)
         self.message = MessageLabel(theme)
@@ -155,8 +172,8 @@ class KeyEditDialog(QDialog):
         self.note_count.setText(f"{len(self.note.toPlainText())}/{MAX_NOTE_LENGTH}")
 
     def _accept(self) -> None:
-        name = self.name.text().strip()
-        if not name:
+        name = self.name.name()
+        if not name.strip():
             return
         try:
             self._save(name, self.note.toPlainText())

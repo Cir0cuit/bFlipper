@@ -5,7 +5,8 @@ Port of the Android Device tab (MIT, ``info/impl/.../ComposableDeviceInfoScreen.
 ``ComposableFirmwareUnsupported.kt``): a header with the Flipper picture in its colour, name,
 model, connection state and battery gauge; the update card (:mod:`.device_update`) and the update
 screen (:mod:`.device_update_view`); Device info with firmware version, build date and storage
-use, and a Full info screen (:mod:`.device_info`); the Remote control screen (:mod:`.remote`);
+use, and a Full info screen (:mod:`.device_info`); the Remote control screen (:mod:`.remote`); the
+card that backs up and restores the Flipper (:mod:`bflipper.ui.dialogs.backup`);
 and the actions Connect/Disconnect, Find my Flipper, Set clock, Restart and Forget (with
 confirmations). An unsupported firmware gets Android's "Outdated firmware" card and a one-time
 dialog. Keyboard: F5 refreshes, Ctrl+R opens the remote control, Ctrl+I the full info.
@@ -16,8 +17,9 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QKeySequence, QShortcut
+import shiboken6
+from PySide6.QtCore import QStandardPaths, Qt
+from PySide6.QtGui import QShortcut
 from PySide6.QtWidgets import (
     QFormLayout,
     QFrame,
@@ -36,13 +38,16 @@ from bflipper.core.clock import set_clock
 from bflipper.core.cloud.firmware import installed_version
 from bflipper.core.connection import WAIT_TEXTS, ConnectionState, Status
 from bflipper.core.device_service import Battery, DeviceInfo
+from bflipper.core.flipperfs import internal_on_sd
 from bflipper.core.qt_bridge import error_text
 from bflipper.core.worker import JobContext
 from bflipper.flipper.device import FlipperDevice
+from bflipper.ui import shortcuts
+from bflipper.ui.dialogs import backup as backup_dialogs
 from bflipper.ui.dialogs.connect import ConnectDialog
 from bflipper.ui.icons import icon
 from bflipper.ui.pages import device_common
-from bflipper.ui.pages._base import AppContext, Page, register_page
+from bflipper.ui.pages._base import AppContext, Command, Page, ShowRemote, register_page
 from bflipper.ui.pages.device_common import StatusLine, channel_color, format_size, version_text
 from bflipper.ui.pages.device_info import FullInfoView
 from bflipper.ui.pages.device_update import UpdateCard
@@ -79,13 +84,10 @@ def storage_text(space: Mapping[str, int] | None) -> str:
 def internal_storage_text(storage: Mapping[str, Mapping[str, int] | None]) -> str:
     """Space of ``/int``, or ``"On the SD card"`` when ``/int`` reports the SD card's numbers.
 
-    Momentum keeps ``/int`` on the SD card, so its ``storage_info("/int")`` answers with the same
-    total and free space as ``/ext``; showing that as internal flash would be wrong.
+    Current firmware keeps ``/int`` in a folder on the SD card, so ``storage_info("/int")`` answers
+    with the same total and free space as ``/ext``; showing that as internal flash would be wrong.
     """
-    internal, sd = storage.get("/int"), storage.get("/ext")
-    if internal and sd and (internal["total"], internal["free"]) == (sd["total"], sd["free"]):
-        return "On the SD card"
-    return storage_text(internal)
+    return "On the SD card" if internal_on_sd(storage) else storage_text(storage.get("/int"))
 
 
 def _restart(device: FlipperDevice, _ctx: JobContext) -> None:
@@ -117,6 +119,7 @@ class DevicePage(Page):
         self._status = ctx.controller.status
         self._was_connected = self._status.is_connected
         self._action_note = False  # the status line holds the result of an action on the connected Flipper
+        self._transfer: backup_dialogs.TransferDialog | None = None  # the open backup or restore dialog
         self._pending = 0  # actions sent to the Flipper whose answer has not come yet
         layout = page_layout(self, self.title)
         self.stack = QStackedWidget()
@@ -127,6 +130,7 @@ class DevicePage(Page):
         self.update_card.awaiting_changed.connect(self._redraw)
         self.update_card.note.connect(self._update_note)
         self.update_card.screen_requested.connect(self._show_update_screen)
+        self.update_card.backup_requested.connect(self.back_up)
         self.update_screen = self.update_card.progress
         self.full_info = FullInfoView(ctx)
         self.full_info.closed.connect(self.show_overview)
@@ -136,12 +140,12 @@ class DevicePage(Page):
         for widget in (self.overview, self.full_info, self.remote, self.update_screen):
             self.stack.addWidget(widget)
 
-        for keys, slot in (
-            ("F5", self._refresh),
-            ("Ctrl+R", self._shortcut_remote),
-            ("Ctrl+I", self._shortcut_full_info),
+        for name, slot in (
+            ("device.refresh", self._refresh),
+            ("device.remote", self._shortcut_remote),
+            ("device.full_info", self._shortcut_full_info),
         ):
-            shortcut = QShortcut(QKeySequence(keys), self)
+            shortcut = QShortcut(shortcuts.first(name), self)
             shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
             shortcut.activated.connect(slot)
 
@@ -167,6 +171,8 @@ class DevicePage(Page):
         layout.addWidget(self.info_card)
         self.remote_card = self._build_remote_card()
         layout.addWidget(self.remote_card)
+        self.backup_card = self._build_backup_card()
+        layout.addWidget(self.backup_card)
         layout.addStretch(1)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -260,10 +266,10 @@ class DevicePage(Page):
             form.addRow(text, value)
         inner.addLayout(form)
         self.full_info_button = QPushButton("Full info")
-        self.full_info_button.setToolTip("Every property of the Flipper (Ctrl+I).")
+        self.full_info_button.setToolTip(shortcuts.with_keys("Every property of the Flipper", "device.full_info") + ".")
         self.full_info_button.clicked.connect(self.show_full_info)
         self.refresh_button = QPushButton("Refresh")
-        self.refresh_button.setToolTip("Read the device info again (F5).")
+        self.refresh_button.setToolTip(shortcuts.with_keys("Read the device info again", "device.refresh") + ".")
         self.refresh_button.clicked.connect(self._refresh)
         buttons = QHBoxLayout()
         buttons.addWidget(self.full_info_button)
@@ -279,9 +285,31 @@ class DevicePage(Page):
         text = label("See the Flipper's screen and press its buttons from this computer.", "muted", wrap=True)
         grid.addWidget(text, 1, 0)
         self.remote_button = QPushButton("Open remote control")
-        self.remote_button.setToolTip("Ctrl+R")
+        self.remote_button.setToolTip(shortcuts.key_text("device.remote"))
         self.remote_button.clicked.connect(self.show_remote)
         grid.addWidget(self.remote_button, 0, 1, 2, 1, Qt.AlignmentFlag.AlignVCenter)
+        grid.setColumnStretch(0, 1)
+        inner.addLayout(grid)
+        return frame
+
+    def _build_backup_card(self) -> QFrame:
+        frame, inner = card()
+        grid = QGridLayout()
+        grid.addWidget(label("Backup", "subtitle"), 0, 0)
+        text = label(
+            "Save the SD card and the settings in a file on this computer, or bring them back from one.",
+            "muted",
+            wrap=True,
+        )
+        grid.addWidget(text, 1, 0)
+        self.backup_button = QPushButton("Back up...")
+        self.backup_button.setToolTip("Copy keys, app data, settings and other files from the Flipper.")
+        self.backup_button.clicked.connect(self.back_up)
+        self.restore_button = QPushButton("Restore...")
+        self.restore_button.setToolTip("Copy files of a backup to the Flipper. Backups of qFlipper work, too.")
+        self.restore_button.clicked.connect(self.restore_backup)
+        grid.addWidget(self.backup_button, 0, 1, 2, 1, Qt.AlignmentFlag.AlignVCenter)
+        grid.addWidget(self.restore_button, 0, 2, 2, 1, Qt.AlignmentFlag.AlignVCenter)
         grid.setColumnStretch(0, 1)
         inner.addLayout(grid)
         return frame
@@ -315,12 +343,11 @@ class DevicePage(Page):
             self.show_overview()
 
     def open_action(self, action: object) -> bool:
-        """Show the update card for update links; offer the firmware of a web updater link."""
+        """Show the update card for update links, or the remote control."""
         if isinstance(action, deeplink.OpenUpdate):
             self.show_overview()
-        elif isinstance(action, deeplink.WebUpdate):
-            self.show_overview()
-            self.update_card.offer_web_update(action.url, action.name)
+        elif isinstance(action, ShowRemote):
+            self.show_remote()
         else:
             return False
         return True
@@ -329,6 +356,7 @@ class DevicePage(Page):
         """Show every device property."""
         if self.update_card.busy:
             return
+        self.remote.stop()  # quick open comes here from the remote control
         self.stack.setCurrentWidget(self.full_info)
         self.full_info.refresh()
 
@@ -355,6 +383,54 @@ class DevicePage(Page):
             if self.stack.currentWidget() is self.full_info:
                 self.full_info.refresh()
 
+    def commands(self) -> list[Command]:
+        """Connection, remote control, full info and what else one click on this page does."""
+        controller = self.ctx.controller
+        status = controller.status
+        notice = self.ctx.unavailable("do this")
+        offline = notice.line if notice is not None else ""
+        update = f"{controller.exclusive}. Wait until it is done." if controller.exclusive else ""
+        if status.can_connect:
+            link = Command("Connect", self.ctx.connect_flipper, keywords="usb bluetooth", show_page=False)
+        else:
+            link = Command("Disconnect", controller.disconnect_device, disabled=update, show_page=False)
+        return [
+            link,
+            Command(
+                "Remote control",
+                self.show_remote,
+                keywords="screen mirror screenshot gif unlock buttons",
+                disabled=update or offline,
+                shortcut="device.remote",
+            ),
+            Command(
+                "Full info",
+                self.show_full_info,
+                keywords="device properties firmware hardware",
+                disabled=update or offline,
+                shortcut="device.full_info",
+            ),
+            Command("Find my Flipper", self.play_alert, keywords="beep blink sound", disabled=update or offline),
+            Command(
+                "Back up the Flipper",
+                self.back_up,
+                keywords="backup save sd card settings",
+                disabled=update or offline,
+            ),
+            Command(
+                "Restore a backup",
+                self.restore_backup,
+                keywords="sd card settings qflipper",
+                disabled=update or offline,
+            ),
+            Command(
+                "Firmware update",
+                self.show_overview,
+                keywords="upgrade release version install changelog",
+                disabled=update,
+            ),
+        ]
+
     def on_show(self) -> None:
         self._visible = True
         if self.stack.currentWidget() is self.remote:
@@ -364,7 +440,14 @@ class DevicePage(Page):
         self._visible = False
         self.remote.stop()
 
+    def busy_reason(self) -> str:
+        dialog = self._open_transfer()
+        return dialog.busy_text if dialog is not None else ""
+
     def shutdown(self) -> None:
+        dialog = self._open_transfer()
+        if dialog is not None:
+            dialog.shutdown()
         self.remote.stop()
         self.update_card.shutdown()
 
@@ -426,6 +509,9 @@ class DevicePage(Page):
         self.update_card.setVisible(connected or self.update_card.awaiting_reconnect)
         self.info_card.setVisible(device is not None)
         self.remote_card.setVisible(connected)
+        self.backup_card.setVisible(connected)
+        for button in (self.backup_button, self.restore_button):
+            button.setEnabled(connected and not controller.exclusive)
         if connected and info is not None:
             self._show_info(info)
             self._on_battery(controller.last_battery)
@@ -591,6 +677,33 @@ class DevicePage(Page):
             owner=self,
         )
         self._queued()
+
+    def _open_transfer(self) -> backup_dialogs.TransferDialog | None:
+        """The backup or restore dialog that is open."""
+        dialog = self._transfer
+        return dialog if dialog is not None and shiboken6.isValid(dialog) and dialog.isVisible() else None
+
+    def back_up(self) -> None:
+        """Open the dialog that saves the Flipper's files in a backup."""
+        if not self.backup_button.isEnabled() or self._open_transfer() is not None:
+            return
+        self.show_overview()  # quick open comes here from the remote control, whose stream costs time
+        dialog = backup_dialogs.BackupDialog(self.ctx, self)
+        self._transfer = dialog
+        dialog.open_and_start()
+
+    def restore_backup(self) -> None:
+        """Let the user pick a backup and open the dialog that restores it."""
+        if not self.restore_button.isEnabled() or self._open_transfer() is not None:
+            return
+        folder = device_common.default_folder(QStandardPaths.StandardLocation.DocumentsLocation)
+        files = device_common.pick_files(self, "Choose a backup", folder, backup_dialogs.FILE_FILTER)
+        if not files or not self.restore_button.isEnabled():
+            return
+        self.show_overview()
+        dialog = backup_dialogs.RestoreDialog(self.ctx, files[0], self)
+        self._transfer = dialog
+        dialog.open_and_start()
 
     def restart(self) -> None:
         """Restart the Flipper after a confirmation."""

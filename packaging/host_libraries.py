@@ -10,7 +10,10 @@ found first, by the program and by everything the desktop loads into it later:
   ("undefined symbol: g_once_init_leave_pointer");
 - with the build machine's fontconfig, a newer font configuration is read with errors;
 - the build machine's D-Bus library brings its ``libsystemd`` along, which the desktop's own
-  libraries then get in place of theirs ("version LIBSYSTEMD_251 not found").
+  libraries then get in place of theirs ("version LIBSYSTEMD_251 not found");
+- with the build machine's ``libgbm``, the EGL driver of a newer distribution does not load
+  ("libwayland-server.so.0 not found"). Only Qt's plugins for a screen without a desktop
+  (eglfs, linuxfb) ask for it or for ``libdrm``.
 
 Qt's GTK theme plugin (``platformthemes/libqgtk3.so``) is part of the bundle: on GNOME, Xfce
 and the other GTK desktops Qt loads it, and bFlipper then shows the desktop's file dialogs.
@@ -63,6 +66,8 @@ HOST_LIBRARIES = (
     "libX11.so.6*",
     "libX11-xcb.so.1*",
     "libdbus-1.so.3*",
+    "libdrm.so.2*",
+    "libgbm.so.1*",
     "libgtk-3.so.0*",
     "libgdk-3.so.0*",
     "libgdk_pixbuf-2.0.so.0*",

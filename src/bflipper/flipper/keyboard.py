@@ -81,6 +81,8 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Final
 
+from bflipper.flipper import forks
+
 __all__ = [
     "KEYBOARD_ROWS",
     "ENTER",
@@ -185,10 +187,9 @@ def layout_for_fork(fork: str | None) -> KeyboardLayout:
 
     Only forks whose text_input.c was checked are mapped; anything else gets ``stock``.
     """
-    f = (fork or "").strip().lower()
-    if "momentum" in f or "roguemaster" in f:
+    if forks.is_momentum(fork) or forks.is_roguemaster(fork):
         return MOMENTUM
-    if "unleashed" in f:
+    if "unleashed" in (fork or "").lower():
         return UNLEASHED
     return STOCK
 

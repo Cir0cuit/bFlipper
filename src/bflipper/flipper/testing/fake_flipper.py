@@ -3,7 +3,9 @@
 :class:`FakeFlipper` is a duck-typed pyserial object (``read``/``write``/``in_waiting``/
 ``reset_input_buffer``/``close``/settable ``dtr``/``timeout``/``is_open``) that behaves like the
 USB CDC port of a real Flipper Zero running firmware a8a24de with protobuf 0.25. Pass it to the
-transport with ``FlipperTransport(serial_factory=lambda port: fake)``.
+transport with ``FlipperTransport(serial_factory=lambda port: fake)``, or with
+``serial_factory=fake.open_port``: each opening is then a :class:`FakePort` of its own, as an
+operating system does it, and one program at a time has the port.
 
 It is meant to be an *independent oracle*: it does its own varint framing and never imports
 ``bflipper.flipper.transport``/``framing``/``screen``. Behaviour reproduced from the firmware:
@@ -36,10 +38,15 @@ It is meant to be an *independent oracle*: it does its own varint framing and ne
 * Empty ``property_get`` key or empty ``storage_list`` path crash the device (hard fault), modelled
   as a reboot; the crash is recorded in :attr:`FakeFlipper.crashes`.
 
+This is the generic Flipper. ``FakeFlipper(firmware=MOMENTUM)`` runs one of the profiles of
+:mod:`bflipper.flipper.testing.firmware` instead: device info, menus, storage, the RPC scenes and
+the on-screen keyboard are then those of that firmware (:mod:`~bflipper.flipper.testing.fake_firmware`).
+
 Every write from the host is kept as one "USB chunk" (split into 64-byte packets) so the
 StopSession extra-byte quirk is modelled exactly. A background device thread processes the
 chunks; :meth:`FakeFlipper.read` blocks for up to :attr:`FakeFlipper.timeout` on a
-``threading.Condition``.
+``threading.Condition``. The Flipper has a clock of its own (``time.perf_counter()``): it counts
+milliseconds, while ``time.monotonic()`` counts in steps of 15.6 ms on Windows before Python 3.13.
 """
 
 from __future__ import annotations
@@ -50,6 +57,7 @@ import hashlib
 import io
 import logging
 import shlex
+import struct
 import tarfile
 import threading
 import time
@@ -68,9 +76,14 @@ from bflipper.flipper.proto import (
     storage_pb2,
     system_pb2,
 )
+from bflipper.flipper.testing.fake_card import FakeCard
+from bflipper.flipper.testing.fake_firmware import FirmwareModel, Transmission
+from bflipper.flipper.testing.fake_keyboard import FakeTextInput
+from bflipper.flipper.testing.firmware import FirmwareProfile
 
 __all__ = [
     "FakeFlipper",
+    "FakePort",
     "FakeUI",
     "MENU_ITEMS",
     "MENU_EXTERNAL_APPS",
@@ -93,6 +106,10 @@ logger = logging.getLogger("bflipper.flipper.testing.fake_flipper")
 PROMPT = b"\r\n>: "
 #: NFC CLI subshell prompt ("[" ANSI_FG_GREEN "nfc" ANSI_RESET "]>: ").
 NFC_PROMPT = b"\r\n[\x1b[32mnfc\x1b[0m]>: "
+#: Prompt of the shell ``subshell_demo`` opens (applications/services/cli/commands/subshell_demo.c).
+DEMO_PROMPT = b"\r\nsubshell>: "
+#: Pins whose mode and level are only set after a question; there with ``sysctl debug 1`` only.
+_DEBUG_PINS = ("PA14", "PA13", "PB6", "PB7")
 #: NTAG216 page count; config pages per the NXP datasheet.
 NTAG216_PAGES = 231
 _NTAG_CFG0, _NTAG_PWD, _NTAG_PACK = 227, 229, 230
@@ -160,6 +177,7 @@ ERROR = 1
 _GAME_FRAME_S = 0.1
 ERROR_DECODE = 2
 ERROR_NOT_IMPLEMENTED = 3
+ERROR_STORAGE_NOT_READY = 5
 ERROR_STORAGE_EXIST = 6
 ERROR_STORAGE_NOT_EXIST = 7
 ERROR_STORAGE_INVALID_PARAMETER = 8
@@ -179,6 +197,7 @@ ERROR_GPIO_UNKNOWN_PIN_MODE = 59
 #: storage_error_get_desc() strings, keyed by the RPC status the FS error maps to.
 _FS_ERROR_DESC: dict[int, str] = {
     OK: "OK",
+    ERROR_STORAGE_NOT_READY: "filesystem not ready",
     ERROR_STORAGE_EXIST: "file/dir already exist",
     ERROR_STORAGE_NOT_EXIST: "file/dir not exist",
     ERROR_STORAGE_INVALID_PARAMETER: "invalid parameter",
@@ -332,9 +351,12 @@ class FakeUI:
     1024-byte u8g2 page layout.
     """
 
-    def __init__(self, name: str = "Fakey", *, fork: str = "Official") -> None:
+    def __init__(self, name: str = "Fakey", *, fork: str = "Official", firmware: FirmwareProfile | None = None) -> None:
         self.name = name
         self.fork = fork  # picks the keyboard layout like the real firmware fork
+        self.firmware = firmware
+        #: Main menu from top to bottom.
+        self.menu_items: list[str] = list(firmware.menu) if firmware is not None else MENU_ITEMS
         #: Text the next keyboard opens with (like a suggested file name); "" = empty field.
         self.text_input_default = ""
         #: Ask "Discard?" on BACK in apps, like Sub-GHz Read with unsaved signals: BACK toggles
@@ -383,6 +405,12 @@ class FakeUI:
         #: Read RAW state ("start", "rec", "idle") and how often OK transmitted in "idle".
         self.raw_state: str = "start"
         self.transmissions: int = 0
+        #: Lines an app shows instead of its normal screen (e.g. "Connection Is Active!").
+        self.app_message: list[str] | None = None
+        #: Question of the system ("dialog" screen), whether it has a "Cancel" button, the answer.
+        self.dialog_lines: list[str] = []
+        self.dialog_can_cancel = True
+        self.dialog_answer: bool | None = None
         #: A fixed 1024-byte frame shown instead of the rendered screen (e.g. a real crash screen).
         self.override_frame: bytes | None = None
 
@@ -400,6 +428,7 @@ class FakeUI:
         self.rpc_app = rpc
         self.app_loaded_file = None
         self.app_button = None
+        self.app_message = None
         self.screen = "app"
 
     def exit_app(self) -> None:
@@ -410,10 +439,16 @@ class FakeUI:
         self.rpc_app = False
         self.app_loaded_file = None
         self.app_button = None
+        self.app_message = None
         self.screen = self._app_return if self._app_return in ("desktop", "menu") else "desktop"
 
     def _open_text_input(self) -> None:
         self.screen = "text_input"
+        if self.firmware is not None:
+            self.keyboard = FakeTextInput(
+                self.text_input_default, keyboard=self.firmware.keyboard, buffer_size=TEXT_INPUT_BUFFER_SIZE
+            )
+            return
         try:
             from bflipper.flipper.keyboard import KeyboardModel, layout_for_fork
         except Exception:  # keyboard module missing or broken: keep the fake importable
@@ -435,17 +470,17 @@ class FakeUI:
             return False
         if type_ == _PRESS:
             self.ongoing_input |= bit
-            self._pressed_at[key] = time.monotonic()
+            self._pressed_at[key] = time.perf_counter()
             if self._read_raw_active() and KEY_NAMES[key] == "ok" and self.raw_state == "idle":
                 self.transmissions += 1  # SubGhzCustomEventViewReadRAWSendStart on InputTypePress
                 return True
-            if self._transmitter_active() and (
-                KEY_NAMES[key] == "ok" or (KEY_NAMES[key] != "back" and self.fork != "Official")
-            ):
+            custom_buttons = self.fork != "Official" if self.firmware is None else self.firmware.custom_buttons
+            if self._transmitter_active() and (KEY_NAMES[key] == "ok" or (KEY_NAMES[key] != "back" and custom_buttons)):
                 self.transmissions += 1  # SubGhzCustomEventViewTransmitterSendStart on InputTypePress
                 return True
             return False
-        if self.game_app and self.screen == "app" and time.monotonic() - self._pressed_at.get(key, 0) < _GAME_FRAME_S:
+        held = time.perf_counter() - self._pressed_at.get(key, 0)
+        if self.game_app and self.screen == "app" and held < _GAME_FRAME_S:
             return False  # down and up between two frames: the game never sees the key
         if not self.ongoing_input & bit:
             logger.debug("non-complementary input dropped: key=%s type=%s", key, type_)
@@ -477,11 +512,11 @@ class FakeUI:
         if kind not in ("short", "repeat", "long"):
             return
         if key == "up":
-            self.menu_index = (self.menu_index - 1) % len(MENU_ITEMS)
+            self.menu_index = (self.menu_index - 1) % len(self.menu_items)
         elif key == "down":
-            self.menu_index = (self.menu_index + 1) % len(MENU_ITEMS)
+            self.menu_index = (self.menu_index + 1) % len(self.menu_items)
         elif key == "ok" and kind == "short":
-            item = MENU_ITEMS[self.menu_index]
+            item = self.menu_items[self.menu_index]
             if item == "Settings":
                 self._open_text_input()
             else:
@@ -525,7 +560,16 @@ class FakeUI:
             if key == "back" and kind == "short":
                 self.screen = "menu"
             return
+        if self.firmware is not None and key == "back" and kind == "short":
+            self.keyboard = None  # the view dispatcher goes back
+            self.screen = "menu"
+            return
         kb.press(key, kind)
+        self.check_text_entered()
+
+    def check_text_entered(self) -> None:
+        """Leave the keyboard when its text was saved or cancelled."""
+        kb = self.keyboard
         if getattr(kb, "cancelled", False):
             self.keyboard = None
             self.screen = "menu"
@@ -533,6 +577,14 @@ class FakeUI:
             self.entered_text = kb.text
             self.keyboard = None
             self.screen = "text_result"
+
+    def _input_dialog(self, key: str, kind: str) -> None:
+        if kind != "short":
+            return
+        if key == "right":
+            self.dialog_answer = True
+        elif key == "back" or (key == "left" and self.dialog_can_cancel):
+            self.dialog_answer = False
 
     def _input_text_result(self, key: str, kind: str) -> None:
         if key in ("back", "ok") and kind == "short":
@@ -546,12 +598,16 @@ class FakeUI:
         if self.screen == "desktop":
             return [self.name, "Desktop", "OK: menu"]
         if self.screen == "menu":
-            first = max(0, min(self.menu_index - 2, len(MENU_ITEMS) - 5))
+            first = max(0, min(self.menu_index - 2, len(self.menu_items) - 5))
             out = []
             for i in range(first, first + 5):
                 mark = ">" if i == self.menu_index else " "
-                out.append(f"{mark} {MENU_ITEMS[i]}")
+                out.append(f"{mark} {self.menu_items[i]}")
             return out
+        if self.screen == "dialog":
+            return [*self.dialog_lines, "<Cancel  Continue>" if self.dialog_can_cancel else "Continue>"]
+        if self.screen == "app" and self.app_message is not None:
+            return self.app_message
         if self.screen == "app":
             out = [self.app_title or "?"]
             if self.rpc_app:
@@ -593,7 +649,7 @@ class FakeUI:
             return img
         for i, line in enumerate(self.lines()[:6]):
             draw.text((1, i * 11), line, font=font, fill=1)
-        if self.screen in ("menu", "app") and not self.locked:
+        if self.screen in ("menu", "app", "dialog") and not self.locked:
             # Real app screens differ from the desktop by far more pixels than a few words of text.
             draw.rectangle((0, 0, 127, 63), outline=1)
         if self._read_raw_active():
@@ -766,6 +822,74 @@ class _Crash(Exception):
     """Internal: the simulated firmware hard-faulted."""
 
 
+class FakePort:
+    """What one :meth:`FakeFlipper.open_port` gives: the port, until it is closed or opened again.
+
+    A handle of an operating system belongs to one opening. The thread that notices an unplugged
+    cable may close its handle when another one is in use already, and must not close that one.
+    """
+
+    def __init__(self, flipper: FakeFlipper) -> None:
+        self._flipper = flipper
+        self._opening = flipper._opened
+
+    def _use(self) -> FakeFlipper:
+        """The Flipper, while this handle has its port. Not under the lock: a test can make a call hang."""
+        if not self.is_open:
+            raise serial.SerialException("Attempting to use a port that is not open")
+        return self._flipper
+
+    @property
+    def is_open(self) -> bool:
+        """``False`` once this handle was closed."""
+        with self._flipper._lock:
+            return self._flipper.is_open and self._flipper._opened == self._opening
+
+    @property
+    def timeout(self) -> float | None:
+        """See :attr:`FakeFlipper.timeout`, which it changes."""
+        return self._flipper.timeout
+
+    @timeout.setter
+    def timeout(self, value: float | None) -> None:
+        self._flipper.timeout = value
+
+    def read(self, size: int = 1) -> bytes:
+        """See :meth:`FakeFlipper.read`."""
+        return self._use().read(size)
+
+    def write(self, data: bytes | bytearray | memoryview) -> int:
+        """See :meth:`FakeFlipper.write`."""
+        return self._use().write(data)
+
+    @property
+    def in_waiting(self) -> int:
+        """Bytes ready to be read."""
+        return self._use().in_waiting
+
+    def reset_input_buffer(self) -> None:
+        """Discard bytes not yet read by the host."""
+        self._use().reset_input_buffer()
+
+    def flush(self) -> None:
+        """No-op (writes are delivered immediately)."""
+
+    @property
+    def dtr(self) -> bool:
+        """See :attr:`FakeFlipper.dtr`."""
+        return self._use().dtr
+
+    @dtr.setter
+    def dtr(self, value: bool) -> None:
+        self._use().dtr = value
+
+    def close(self) -> None:
+        """Close the port, if this handle still has it."""
+        with self._flipper._lock:
+            if self.is_open:
+                self._flipper.close()
+
+
 class FakeFlipper:
     """Simulated Flipper Zero behind a pyserial-like interface.
 
@@ -775,11 +899,20 @@ class FakeFlipper:
         split_reads: If True, :meth:`read` returns at most one byte per call (stress-tests
             stream reassembly).
         response_delay: Extra seconds before each RPC request is handled ("slow device").
+        fork: ``firmware.origin.fork`` of the generic Flipper; also picks its keyboard.
+        firmware: Run this firmware (:mod:`bflipper.flipper.testing.firmware`); replaces ``fork``.
+        app_start_delay: Seconds the loader takes to answer ``app_start`` (:attr:`app_start_delay`).
+        rename_delay: Seconds a rename takes. Official firmware and Unleashed copy the file.
+        write_rate: Bytes per second the Flipper takes from the USB port. :meth:`write` then blocks
+            like a serial port whose buffer is full, and raises after ``write_timeout``.
+        card_size: Size of the SD card in bytes. A write that does not fit fails as on a full card.
 
     Assertion state: :attr:`fs`, :attr:`ui`, :attr:`received_inputs`, :attr:`cli_history`,
     :attr:`rpc_requests`, :attr:`locked`, :attr:`running_app`, :attr:`crashes`,
-    :attr:`reboots`, :attr:`frames_sent`. Fault injection: :meth:`disconnect`,
-    :meth:`pin_lock`, :meth:`reconnect`, :meth:`lock`.
+    :attr:`reboots`, :attr:`frames_sent`, :attr:`transmissions`. Fault injection:
+    :meth:`disconnect`, :meth:`pin_lock`, :meth:`pin_unlock`, :meth:`reconnect`, :meth:`lock`,
+    :attr:`sd_card`, :attr:`card_size`, :attr:`update_result`, :attr:`fap_api`,
+    :meth:`advance_clock`, :attr:`clock_stopped`.
     """
 
     def __init__(
@@ -790,14 +923,24 @@ class FakeFlipper:
         split_reads: bool = False,
         response_delay: float = 0.0,
         fork: str = "Official",
+        firmware: FirmwareProfile | None = None,
+        app_start_delay: float = 0.0,
+        rename_delay: float = 0.0,
+        write_rate: float | None = None,
+        card_size: int | None = None,
     ) -> None:
+        if firmware is not None:
+            fork = firmware.fork
         self.name = name
+        self.firmware = firmware
         self.fork = fork  # firmware_origin_fork; also picks the on-screen keyboard layout
         self.port = "fake"
         self.motd_delay = motd_delay
         self.split_reads = split_reads
         self.response_delay = response_delay
-        self.timeout: float | None = 0.05
+        #: The program opens a real port with 0.05. Here nothing depends on it but how long the reader
+        #: thread takes to notice that the link is closed, which every test waits for.
+        self.timeout: float | None = 0.01
         self.write_timeout: float | None = 10.0
         self.baudrate = 230400
 
@@ -808,6 +951,8 @@ class FakeFlipper:
 
         # port / link state
         self.is_open = True
+        self._opened = 0  # counts how often the port was opened
+        self._taken = False  # a program has it from open_port() and has not closed it
         self._dtr = True
         self._unplugged = False
         self._rebooted = False  # port vanished because of a reboot/crash; comes back on reopen
@@ -815,9 +960,13 @@ class FakeFlipper:
         # CDC device, that handle stays dead until the host closes and re-opens the port.
         self._stale_handle = False
         self._gen = 0  # bumps on every shell/session teardown
+        #: When the bytes that are being processed were taken: they were there together.
+        self.chunk_at = float("-inf")
+        self._in_chunk = False  # the device thread is at one of them, perhaps in a pause
+        self._emptying = False  # _empty_buffer() runs
 
         # shell state
-        self._mode = "off"  # off|booting|cli|log|yn|raw|rpc|rpc_closing|dead
+        self._mode = "off"  # off|booting|cli|log|top|busy|yn|text|raw|rpc|rpc_closing|dead
         self._motd_due: float | None = None
         self._line = bytearray()
         self._log_next: float | None = None
@@ -825,11 +974,17 @@ class FakeFlipper:
         self._yn_handler: Callable[[int], None] | None = None
         # NFC CLI subshell and the tag on the back of the device (None = no tag in the field).
         self._nfc_shell = False
+        self._demo_shell = False  # the shell of subshell_demo
+        #: Seconds a ``storage`` command of the command line takes. It does not look at its input
+        #: meanwhile, so a Ctrl+C waits for the shell, and a new shell for the end of the command.
+        self.storage_delay = 0.0
+        self._busy_until: float | None = None
         self._nfc_auth = False  # PWD_AUTH session kept by raw -k
         self.nfc_tag: list[bytes] | None = self.blank_ntag216()
         self.nfc_history: list[str] = []
         self._raw_remaining = 0
         self._raw_path = ""
+        self._typed = bytearray()  # by the user for ``storage write``
         self._subghz_rx_packets = 0
         self._rpc_buf = bytearray()
         #: Owner of the RPC session: "usb" (start_rpc_session) or "ble" (see ble_session_open).
@@ -837,9 +992,47 @@ class FakeFlipper:
         self._ble_session = 0  # number of the BLE RPC session opened last (see ble_take)
 
         # assertion state
+        #: Content of the storage: path -> bytes, or None for a folder. With a firmware profile it
+        #: is a :class:`FakeCard`: ``/int`` is a folder of the SD card, letter case does not count.
         self.fs: dict[str, bytes | None] = {}
+        #: Timestamp per path. Not used with a firmware profile: the card has one, ``fs.timestamp``.
         self.mtimes: dict[str, int] = {}
-        self.ui = FakeUI(name, fork=fork)
+        self.ui = FakeUI(name, fork=fork, firmware=firmware)
+        self.model: FirmwareModel | None = None
+        if firmware is not None:
+            card = FakeCard(self._timestamp)
+            self.fs = card
+            self.model = FirmwareModel(self, firmware, card)
+        #: Seconds a rename takes (the RPC session answers nothing else meanwhile).
+        self.rename_delay = rename_delay
+        #: Bytes per second :meth:`write` gets rid of, or None for "at once".
+        self.write_rate = write_rate
+        self._card_size: int | None = None
+        self._sd_card = True
+        #: The Flipper is locked with a PIN (:meth:`pin_lock`).
+        self.pin_locked = False
+        #: Settings of Momentum and RogueMaster: keep the session of a PIN-locked Flipper.
+        self.allow_locked_rpc_usb = False
+        self.allow_locked_rpc_ble = False
+        #: API an app on the card was built for, by path; the firmware's own if it is not listed.
+        self.fap_api: dict[str, tuple[int, int]] = {}
+        #: The Bad USB app is set to type over Bluetooth: opening a script ends the Bluetooth link
+        #: (firmware profiles only).
+        self.bad_usb_over_ble = False
+        #: Called then; FakeBlePeripheral drops its link.
+        self.on_ble_taken: Callable[[], None] | None = None
+        #: Code system_update answers instead of checking the package (UpdatePrepareResult).
+        self.update_result: int | None = None
+        #: Manifest of the update that would start at the next reboot (firmware profiles only).
+        self.armed_update: str | None = None
+        #: Sub-GHz transmissions, over RPC and CLI (firmware profiles only).
+        self.transmissions: list[Transmission] = []
+        #: Radio time per second of signal: 1.0 = real time (firmware profiles only).
+        self.tx_time_scale = 1.0
+        #: Names of the infrared signals that were sent over RPC (firmware profiles only).
+        self.infrared_sent: list[str] = []
+        #: Values of gui_send_ascii_event_request (Momentum and RogueMaster profiles).
+        self.ascii_events: list[int] = []
         self.subghz_tx: list[tuple[str, int, int]] = []  # (path, repeat, device) per tx_from_file
         #: Device the radio really used per tx_from_file (1 falls back to 0 without a module).
         self.subghz_tx_radio: list[int] = []
@@ -851,10 +1044,12 @@ class FakeFlipper:
         self.subghz_rx_key: str | None = None
         #: Momentum/Unleashed "custom button" original (custom_btn.c): set by decoding, cleared
         #: only by tx_from_file's cleanup. While set, the Princeton encoder sends this button.
+        #: With a firmware profile sending sets it too, the end of the app clears it, and it is one
+        #: hex digit for a remote with 4-bit button codes ("30", "C0", "03" and "0C" are 8-bit).
         self.subghz_custom_btn: str | None = None
         #: Seconds the loader takes to answer app_start (a .fap unpacking its assets); the app is
         #: already running meanwhile and the RPC worker answers nothing else.
-        self.app_start_delay = 0.0
+        self.app_start_delay = app_start_delay
         #: Status app_start answers instead of starting (16 = ERROR_APP_CANT_START, e.g. out of memory).
         self.app_start_status: int | None = None
         self.received_inputs: list[tuple[int, int]] = []
@@ -877,9 +1072,13 @@ class FakeFlipper:
         self.app_data: list[bytes] = []
         self._rtc_base = _dt.datetime(2026, 1, 1, 12, 0, 0)
         self._rtc_weekday = self._rtc_base.isoweekday()
-        self._rtc_mono = time.monotonic()
-        self._boot_mono = time.monotonic()
+        self._rtc_mono = time.perf_counter()
+        self._clock_stopped = False
+        self._boot_mono = time.perf_counter()
         self._reset_fs()
+        self.card_size = card_size
+        if self.model is not None:
+            self.model.boot()
         self._reset_rpc_state()
 
         self._stop = False
@@ -894,17 +1093,18 @@ class FakeFlipper:
         """Return up to ``size`` bytes, blocking up to :attr:`timeout` for the first byte."""
         with self._cond:
             self._check_usable()
+            opened = self._opened
             timeout = self.timeout
-            deadline = None if timeout is None else time.monotonic() + timeout
+            deadline = None if timeout is None else time.perf_counter() + timeout
             while not self._tx:
                 if deadline is None:
                     self._cond.wait()
                 else:
-                    remaining = deadline - time.monotonic()
+                    remaining = deadline - time.perf_counter()
                     if remaining <= 0:
                         break
                     self._cond.wait(remaining)
-                self._check_usable()
+                self._check_usable(opened)
             n = min(size, len(self._tx))
             if self.split_reads:
                 n = min(n, 1)
@@ -917,10 +1117,30 @@ class FakeFlipper:
         data = bytes(data)
         with self._cond:
             self._check_usable()
+            if self.write_rate:
+                return self._write_slowly(data, self.write_rate)
             # The device CLI reads the pipe in chunks of at most 64 bytes (CLI_READ_BUFFER_SIZE);
             # one host write is one transfer, so separate writes never merge into one chunk.
             for i in range(0, len(data), _USB_PACKET):
                 self._rx.append(data[i : i + _USB_PACKET])
+            self._cond.notify_all()
+        return len(data)
+
+    def _write_slowly(self, data: bytes, rate: float) -> int:
+        """:meth:`write` at :attr:`write_rate`: a packet is accepted when the one before is taken."""
+        opened = self._opened
+        give_up = None if self.write_timeout is None else time.perf_counter() + self.write_timeout
+        for i in range(0, len(data), _USB_PACKET):
+            packet = data[i : i + _USB_PACKET]
+            taken = time.perf_counter() + len(packet) / rate
+            while (remaining := taken - time.perf_counter()) > 0:
+                if give_up is not None and time.perf_counter() >= give_up:
+                    raise serial.SerialTimeoutException("Write timeout")
+                if give_up is not None:
+                    remaining = min(remaining, max(0.0, give_up - time.perf_counter()))
+                self._cond.wait(remaining)
+                self._check_usable(opened)
+            self._rx.append(packet)
             self._cond.notify_all()
         return len(data)
 
@@ -962,6 +1182,7 @@ class FakeFlipper:
             if value:
                 self._start_shell()
             else:
+                self._empty_buffer()
                 self._kill_shell("DTR low")
             self._cond.notify_all()
 
@@ -974,11 +1195,29 @@ class FakeFlipper:
                 self._start_shell()
                 self._cond.notify_all()
 
+    def open_port(self, _port: str = "") -> FakePort:
+        """Open the port the way an operating system does: one program at a time has it.
+
+        Raises:
+            serial.SerialException: a program that opened it before has not closed it yet.
+        """
+        with self._cond:
+            gone = self._unplugged or self._rebooted or self._stale_handle
+            if self._taken and self.is_open and not gone:
+                raise serial.SerialException(f"[Errno 11] Could not exclusively lock port {self.port}")
+            if gone:
+                self.close()  # what is left of the port from before
+            self.open()
+            self._taken = True
+            return FakePort(self)
+
     def close(self) -> None:
         """Close the port: DTR drops, the shell and RPC session die."""
         with self._cond:
+            self._taken = False
             if not self.is_open:
                 return
+            self._empty_buffer()
             self.is_open = False
             if self._dtr:
                 self._dtr = False
@@ -998,10 +1237,50 @@ class FakeFlipper:
             self._cond.notify_all()
 
     def pin_lock(self) -> None:
-        """PIN lock: the desktop locks and USB CDC is disabled (port vanishes)."""
+        """PIN lock: the desktop locks and USB CDC is disabled (port vanishes).
+
+        A session over Bluetooth goes on here; ``FakeBlePeripheral.pin_lock()`` also does what
+        Momentum and RogueMaster do to it.
+        """
         with self._cond:
+            self.pin_locked = True
+            if self.rpc_owner == "ble" or self._keeps_locked_usb:
+                self._set_locked(True)
+                if not self._keeps_locked_usb:
+                    self.usb_gone("PIN lock")
+                return
             self.ui.locked = True
             self.disconnect()
+
+    def pin_unlock(self) -> None:
+        """The PIN was entered on the Flipper (or a session unlocked it): the USB port is back."""
+        with self._cond:
+            if not self.pin_locked:
+                return
+            self.pin_locked = False
+            if self._unplugged:
+                self.usb_back()
+            self._set_locked(False)
+
+    @property
+    def _keeps_locked_usb(self) -> bool:
+        return self.firmware is not None and self.firmware.lock_closes_ble_rpc and self.allow_locked_rpc_usb
+
+    def usb_gone(self, reason: str) -> None:
+        """The USB serial port disappears. A session over Bluetooth is not affected."""
+        with self._cond:
+            if self.rpc_owner != "ble":
+                self.disconnect()
+                return
+            logger.debug("fake: USB port gone (%s)", reason)
+            self._unplugged = True
+
+    def usb_back(self) -> None:
+        """The USB serial port is there again; a handle from before stays dead."""
+        with self._cond:
+            if self._unplugged and self.is_open:
+                self._stale_handle = True
+            self._unplugged = False
 
     def reconnect(self) -> None:
         """Undo :meth:`disconnect`/:meth:`pin_lock`; the host must re-open (DTR cycle).
@@ -1010,10 +1289,85 @@ class FakeFlipper:
         closes and re-opens the port, as with a real device that re-enumerated.
         """
         with self._cond:
-            if self._unplugged and self.is_open:
-                self._stale_handle = True
-            self._unplugged = False
+            self.usb_back()
+            self.pin_locked = False
             self.ui.locked = False
+
+    @property
+    def card_size(self) -> int | None:
+        """Size of the SD card in bytes, or None: 8 GB and never full."""
+        return self._card_size
+
+    @card_size.setter
+    def card_size(self, value: int | None) -> None:
+        with self._cond:
+            self._card_size = value
+            if self.model is not None:
+                self.model.card.size = value
+
+    @property
+    def sd_card(self) -> bool:
+        """False: the SD card is out (every storage request is answered with NOT_READY)."""
+        return self._sd_card
+
+    @sd_card.setter
+    def sd_card(self, value: bool) -> None:
+        with self._cond:
+            put_in = value and not self._sd_card
+            self._sd_card = value
+            if self.model is not None:
+                self.model.card.present = value
+                if put_in:
+                    self.model.card_mounted()
+
+    def install_fap(self, path: str, *, api: tuple[int, int] | None = None) -> None:
+        """Put an app on the SD card. With a firmware profile it was built for ``api`` (default: its own)."""
+        with self._cond:
+            if self.model is None:
+                self._mkdirs(path.rsplit("/", 1)[0])
+                self.fs[path] = b"\x7fELF"
+                return
+            for i, char in enumerate(path):
+                if char == "/" and i > len("/ext") and path[:i] not in self.fs:
+                    self.fs[path[:i]] = None
+            major, minor = api or self.model.profile.api
+            # application_manifest.h: magic, manifest version, API minor and major, hardware target
+            self.fs[path] = b"\x7fELF" + bytes(60) + struct.pack("<IIHHH", 0x52474448, 1, minor, major, 7)
+            if api is not None:
+                self.fap_api[self.model.card.resolve(path)[1]] = api
+
+    def answer_dialog(self, accept: bool) -> None:
+        """Press "Continue" (or "Cancel" / Back) on the question on the Flipper's screen."""
+        with self._cond:
+            if self.ui.screen != "dialog":
+                raise RuntimeError(f"no question on the screen, but {self.ui.screen!r}")
+            self.ui.dialog_answer = accept
+            self._cond.notify_all()
+
+    def _ask(self, lines: list[str], *, can_cancel: bool) -> bool:
+        """``dialog_message_show()``: the calling thread waits for the user."""
+        ui = self.ui
+        before = ui.screen
+        ui.dialog_lines, ui.dialog_can_cancel, ui.dialog_answer = lines, can_cancel, None
+        ui.screen = "dialog"
+        self._redraw()
+        self._pause(float("inf"), until=lambda: ui.dialog_answer is not None)
+        ui.screen = before
+        self._redraw()
+        return bool(ui.dialog_answer)
+
+    def _pause(self, seconds: float, *, until: Callable[[], bool] | None = None) -> None:
+        """The RPC session waits, the rest of the Flipper goes on. Ends when ``until()`` is true."""
+        end = time.perf_counter() + seconds
+        while not self._stop and not (until is not None and until()):
+            now = time.perf_counter()
+            if now >= end or self._emptying:
+                return
+            wake = end
+            if self.model is not None:
+                self.model.run_timers(now)
+                wake = min(end, self.model.next_timer() or end)
+            self._cond.wait(min(0.5, max(0.0, wake - now)))
 
     def show_pairing_code(self, code: str | None) -> None:
         """Show (``"123456"``) or hide (``None``) the Bluetooth "Pairing code" screen."""
@@ -1116,13 +1470,13 @@ class FakeFlipper:
         caller, which would send it to a connection that no longer exists.
         """
         with self._cond:
-            deadline = time.monotonic() + timeout
+            deadline = time.perf_counter() + timeout
 
             def gone() -> bool:
                 return self._rebooted or self.rpc_owner != "ble" or self._ble_session != session or self._stop
 
             while not self._tx and not gone():
-                remaining = deadline - time.monotonic()
+                remaining = deadline - time.perf_counter()
                 if remaining <= 0:
                     return b""
                 self._cond.wait(remaining)
@@ -1159,6 +1513,7 @@ class FakeFlipper:
             if value is None:
                 if self.ui.running_app is not None:
                     self._exit_app()
+                self._app_changed()
             else:
                 self.ui.start_app(value)
                 self._redraw()
@@ -1192,19 +1547,21 @@ class FakeFlipper:
                 self._ui_input(key, type_)
 
     # ================================================================== internals: port/shell
-    def _check_usable(self) -> None:
+    def _check_usable(self, opened: int | None = None) -> None:
+        """Fail when the port is gone, or is not the one of the opening number ``opened`` any more."""
         if self._unplugged or self._rebooted or self._stale_handle:
             raise serial.SerialException(
                 "device reports readiness to read but returned no data "
                 "(device disconnected or multiple access on port?)"
             )
-        if not self.is_open:
+        if not self.is_open or opened not in (None, self._opened):
             raise serial.SerialException("Attempting to use a port that is not open")
 
     def _reopen_port(self) -> None:
         if self._unplugged:
             raise serial.SerialException(f"[Errno 2] could not open port {self.port}: No such file or directory")
         self.is_open = True
+        self._opened += 1
         self._stale_handle = False
         self._dtr = False
         self._tx.clear()
@@ -1216,18 +1573,24 @@ class FakeFlipper:
 
     def _boot(self) -> None:
         self.ui.reset()
-        self._boot_mono = time.monotonic()
+        self._busy_until = None
+        self._boot_mono = time.perf_counter()
         self._reset_rpc_state()
         self.gpio_modes = [None] * _GPIO_PINS
         self.otg = False
+        if self.model is None:
+            self.pin_locked = False
+        else:
+            self.ui.locked = self.pin_locked  # the lock is a flag in the RTC: it survives a restart
+            self.model.boot()
 
     def _start_shell(self) -> None:
         self._gen += 1
         self._mode = "booting"
         self._line.clear()
-        self._nfc_shell = False  # a new shell session starts at the main prompt
+        self._nfc_shell = self._demo_shell = False  # a new shell session starts at the main prompt
         self._nfc_auth = False
-        self._motd_due = time.monotonic() + max(0.0, self.motd_delay)
+        self._motd_due = max(time.perf_counter() + max(0.0, self.motd_delay), self._busy_until or 0.0)
         self._cond.notify_all()
 
     def _kill_shell(self, reason: str) -> None:
@@ -1235,6 +1598,8 @@ class FakeFlipper:
         self._gen += 1
         if self._mode in ("rpc", "rpc_closing"):
             self._close_rpc_session()
+        if self.model is not None:
+            self.model.shell_killed()
         self._mode = "off"
         self._motd_due = None
         self._log_next = None
@@ -1251,8 +1616,17 @@ class FakeFlipper:
         self._tx.clear()
         self._cond.notify_all()
 
+    def _crash(self, reason: str) -> None:
+        """The firmware stops and restarts (``furi_crash``, ``furi_check``, a hard fault)."""
+        if self._rebooted:
+            return
+        self.crashes.append(reason)
+        logger.error("fake: firmware crash: %s", reason)
+        self._vanish(f"crash: {reason}")
+
     def _emit(self, data: bytes) -> None:
-        if not data or self._unplugged or self._rebooted or not self.is_open:
+        no_port = self.rpc_owner != "ble" and (self._unplugged or not self.is_open)
+        if not data or no_port or self._rebooted:
             return
         self._tx += data
         self._cond.notify_all()
@@ -1264,27 +1638,60 @@ class FakeFlipper:
     def _run(self) -> None:
         with self._cond:
             while not self._stop:
-                now = time.monotonic()
+                now = time.perf_counter()
                 self._run_timers(now)
-                if self._rx and self._mode not in ("booting",):
-                    chunk = self._rx.popleft()
-                    try:
-                        self._process_chunk(chunk)
-                    except Exception:  # never let the device thread die
-                        logger.exception("fake: error while processing %r", chunk[:32])
+                if self._rx and self._mode not in ("booting", "busy"):
+                    self._next_chunk()
                     continue
-                waits = [t for t in (self._motd_due, self._log_next) if t is not None]
+                app_timer = self.model.next_timer() if self.model is not None else None
+                busy = self._busy_until if self._mode == "busy" else None
+                waits = [t for t in (self._motd_due, self._log_next, busy, app_timer) if t is not None]
                 timeout = max(0.0, min(waits) - now) if waits else 0.5
                 self._cond.wait(timeout)
 
+    def _next_chunk(self) -> None:
+        chunk = self._rx.popleft()
+        self._in_chunk = True
+        try:
+            self._process_chunk(chunk)
+        except Exception:  # never let the device thread die
+            logger.exception("fake: error while processing %r", chunk[:32])
+        finally:
+            self._in_chunk = False
+
+    def _empty_buffer(self) -> None:
+        """The port closes: what the RPC session has received by then is still carried out.
+
+        ``cli_vcp.c`` takes received bytes and the closed port in order, and ``rpc.c`` ends a session
+        when its buffer is empty. A restart, which nobody waits for, would else be lost whenever the
+        host closes the port before the device thread gets to run.
+        """
+        if self._in_chunk:
+            return  # a request that takes long is cut off, and what waits behind it
+        self._emptying = True
+        try:
+            while self._rx and self._mode == "rpc":
+                self._next_chunk()
+        finally:
+            self._emptying = False
+
     def _run_timers(self, now: float) -> None:
+        if self.model is not None:
+            self.model.run_timers(now)
         if self._motd_due is not None and now >= self._motd_due:
             self._motd_due = None
             if self._mode == "booting":
-                self._emit(MOTD + PROMPT)
+                self._emit(self._motd() + PROMPT)
                 self._mode = "cli"
+        if self._mode == "busy" and self._busy_until is not None and now >= self._busy_until:
+            self._busy_until = None
+            self._mode = "cli"
+            self._emit(self._prompt())
         if self._log_next is not None and now >= self._log_next:
-            if self._mode == "log":
+            if self._mode == "top":
+                self._emit_top()
+                self._log_next = now + 1.0
+            elif self._mode == "log":
                 self._log_count += 1
                 tick = int((now - self._boot_mono) * 1000)
                 self._emit_text(f"{tick} \x1b[0;32m[I][FakeLog] \x1b[0mheartbeat {self._log_count}\r\n")
@@ -1292,7 +1699,14 @@ class FakeFlipper:
             else:
                 self._log_next = None
 
+    def _motd(self) -> bytes:
+        if self.firmware is None:
+            return MOTD
+        text = MOTD.replace(b"https://docs.flipper.net/zero/development/cli", self.firmware.manual_url.encode())
+        return text.replace(FIRMWARE_LINE.encode(), self.firmware.firmware_line.encode())
+
     def _process_chunk(self, chunk: bytes) -> None:
+        self.chunk_at = time.perf_counter()
         mode = self._mode
         if mode in ("off", "dead"):
             return
@@ -1330,7 +1744,7 @@ class FakeFlipper:
                 self._emit_text(f"\r\nPackets received {self._subghz_rx_packets}")
                 self._emit(PROMPT)
             return
-        if mode == "log":
+        if mode in ("log", "top"):
             # cli_is_pipe_broken_or_is_etx_next_char(): every byte is consumed, ETX stops
             if byte == 0x03:
                 self._log_next = None
@@ -1343,10 +1757,45 @@ class FakeFlipper:
             if handler is not None:
                 handler(byte)
             return
+        if mode == "text":
+            # storage_cli.c: storage_cli_write() gives every byte back and stores it at the end
+            if byte != 0x03:
+                self._typed.append(byte)
+                self._emit(bytes([byte]))
+                return
+            typed, self._typed = bytes(self._typed), bytearray()
+            if self.model is not None:
+                self.model.card.append(self._raw_path, typed)
+            else:
+                self.fs[self._raw_path] = (self.fs.get(self._raw_path) or b"") + typed
+                self._touch(self._raw_path)
+            self._mode = "cli"
+            self._emit(b"\r\n" + PROMPT)
+            return
+        if mode == "echo":
+            if byte == 0x03:
+                self._mode = "cli"
+                self._emit(PROMPT)
+            else:
+                self._emit(bytes([byte]))
+            return
+        if mode == "subghz_tx":
+            assert self.model is not None
+            self.model.cli_tx_byte(byte)
+            return
         if mode == "raw":
             path = self._raw_path
-            self.fs[path] = (self.fs.get(path) or b"") + bytes([byte])
-            self._touch(path)
+            if self._room() < 1:
+                # storage_cli.c: a write cut short ends the command with the text of "no error"
+                self._mode = "cli"
+                self._emit_text("Storage error: OK\r\n")
+                self._emit(PROMPT)
+                return
+            if self.model is not None:
+                self.model.card.append(path, bytes([byte]))
+            else:
+                self.fs[path] = (self.fs.get(path) or b"") + bytes([byte])
+                self._touch(path)
             self._raw_remaining -= 1
             if self._raw_remaining <= 0:
                 self._mode = "cli"
@@ -1363,6 +1812,8 @@ class FakeFlipper:
             self.cli_history.append(line)
             if self._nfc_shell:
                 self._run_nfc_command(line)
+            elif self._demo_shell:
+                self._run_demo_command(line)
             else:
                 self._run_command(line)
             if self._mode == "cli":
@@ -1389,7 +1840,7 @@ class FakeFlipper:
         if " " in line.lstrip():
             return  # argument completion is not modelled
         prefix = line.strip()
-        variants = sorted(name for name in self._command_handlers() if name.startswith(prefix))
+        variants = sorted(name for name in self._commands() if name.startswith(prefix))
         if len(variants) == 1 and variants[0] != prefix:
             completed = variants[0]
             self._line = bytearray(completed.encode("ascii"))
@@ -1417,16 +1868,42 @@ class FakeFlipper:
             "exit": self._cmd_exit,
             "subghz": self._cmd_subghz,
             "nfc": self._cmd_nfc,
+            "gpio": self._cmd_gpio,
+            "top": self._cmd_top,
+            "subshell_demo": self._cmd_subshell_demo,
         }
+
+    def _commands(self) -> dict[str, Callable[[str], None]]:
+        """The commands this firmware has. One that is not modelled prints nothing."""
+        handlers = self._command_handlers()
+        model = self.model
+        if model is None:
+            return handlers
+
+        def handler(name: str) -> Callable[[str], None]:
+            own = getattr(model, "cli_help" if name == "?" else f"cli_{name}", None)
+            return own or handlers.get(name) or (lambda _args: None)
+
+        return {name: handler(name) for name in model.commands()}
 
     def _run_command(self, line: str) -> None:
         cmd, _, args = line.partition(" ")
         args = args.strip()
-        handler = self._command_handlers().get(cmd)
+        handler = self._commands().get(cmd)
+        if self.model is not None:
+            if handler is None:
+                self._emit_text(f"\x1b[31m{self.model.not_found(cmd)}\x1b[0m")
+                return
+            if cmd in self.model.profile.cli_exclusive and self.ui.running_app is not None:
+                self._emit_text("\x1b[31mthis command cannot be run while an application is open\x1b[0m")
+                return
         if handler is None:
             self._emit_text(f"\x1b[31mcould not find command `{cmd}`, try `help`\x1b[0m")
             return
         handler(args)
+        if cmd == "storage" and self._mode == "cli" and self.storage_delay > 0:
+            self._busy_until = time.perf_counter() + self.storage_delay
+            self._mode = "busy"
 
     # ------------------------------------------------------------------ NFC CLI subshell
     @staticmethod
@@ -1441,7 +1918,19 @@ class FakeFlipper:
         return pages
 
     def _prompt(self) -> bytes:
-        return NFC_PROMPT if self._nfc_shell else PROMPT
+        return NFC_PROMPT if self._nfc_shell else DEMO_PROMPT if self._demo_shell else PROMPT
+
+    def _cmd_subshell_demo(self, _args: str) -> None:
+        self._demo_shell = True
+        self._emit_text("\r\n+----+\r\n| Hello world! |\r\n+----+\r\n")
+
+    def _run_demo_command(self, line: str) -> None:
+        if line == "exit":
+            self._demo_shell = False
+        elif line == "subcommand":
+            self._emit_text("This is a \u2728\x1b[31ms\x1b[33mu\x1b[34mb\x1b[32mcommand\x1b[0m\u2728!")
+        else:
+            self._emit_text(f"\x1b[31mcould not find command `{line}`, try `help`\x1b[0m")
 
     def _cmd_nfc(self, _args: str) -> None:
         if self.ui.running_app == "NFC":
@@ -1577,7 +2066,9 @@ class FakeFlipper:
             if self.subghz_rx_key is not None:
                 key = self.subghz_rx_key
                 self._emit_text(f"Princeton 24bit\r\nKey:0x00{key}\r\n")
-                if self.fork in ("Momentum", "Unleashed") and self.subghz_custom_btn is None:
+                if self.model is not None:
+                    self.model.princeton_received(int(key, 16))
+                elif self.fork in ("Momentum", "Unleashed") and self.subghz_custom_btn is None:
                     self.subghz_custom_btn = key[-2:]
             self._subghz_rx_packets = 0 if self.subghz_rx_key is None else 1
             self._mode = "subghz_rx"
@@ -1616,13 +2107,16 @@ class FakeFlipper:
         finally:
             self.subghz_custom_btn = None  # subghz_custom_btns_reset() at the end, on every path
 
+    def _device_info(self, sep: str) -> list[tuple[str, str]]:
+        return _info_entries(self.name, sep, self.fork) if self.model is None else self.model.device_info(sep)
+
     def _cmd_device_info(self, _args: str) -> None:
-        for key, value in _info_entries(self.name, "_", self.fork):
+        for key, value in self._device_info("_"):
             self._emit_text(f"{key:<30}: {value}\r\n")
 
     def _cmd_info(self, args: str) -> None:
         if args == "device":
-            entries = _info_entries(self.name, ".", self.fork)
+            entries = self._device_info(".")
         elif args == "power":
             entries = _power_entries(".")
         elif args == "power_debug":
@@ -1634,7 +2128,7 @@ class FakeFlipper:
             self._emit_text(f"{key:<30}: {value}\r\n")
 
     def _cmd_uptime(self, _args: str) -> None:
-        s = int(time.monotonic() - self._boot_mono)
+        s = int(time.perf_counter() - self._boot_mono)
         self._emit_text(f"Uptime: {s // 3600}h{s // 60 % 60}m{s % 60}s")
 
     def _cmd_date(self, args: str) -> None:
@@ -1663,7 +2157,9 @@ class FakeFlipper:
     def _cmd_loader(self, args: str) -> None:
         sub, _, rest = args.partition(" ")
         rest = rest.strip()
-        if sub == "list":
+        if sub == "list" and self.model is not None:
+            self.model.cli_loader_list()
+        elif sub == "list":
             self._emit_text("Apps:\r\n")
             for name in SYSTEM_APPS:
                 self._emit_text(f"\t{name}\r\n")
@@ -1701,12 +2197,82 @@ class FakeFlipper:
                 "\tclose\r\n\tinfo\r\n\tsignal <signal:number> [<argument:hex>]"
             )
 
-    def _cmd_log(self, _args: str) -> None:
+    def _cmd_top(self, args: str) -> None:
+        self._emit_top()
+        if args != "0":
+            self._mode = "top"
+            self._log_next = time.perf_counter() + 1.0
+
+    def _emit_top(self) -> None:
+        """One picture of ``top``: it starts in the corner of the screen and erases what is left of the old one."""
+        uptime = int(time.perf_counter() - self._boot_mono)
+        self._emit_text(
+            f"\x1b[1;1HThreads: 2, ISR Time: 0.10%, Uptime: 0h{uptime // 60}m{uptime % 60}s\x1b[0K\r\n"
+            "Heap: total 186112, free 154320, minimum 148224, max block 151552\x1b[0K\r\n\x1b[0K\r\n"
+            f"{'AppID':<17} {'Name':<20} {'State':<10} {'Prio':>5}\x1b[0K\r\n"
+            f"{'cli_vcp':<17} {'CliVcp':<20} {'Blocked':<10} {16:>5}\x1b[0K\r\n\x1b[0J"
+        )
+
+    def _cmd_gpio(self, args: str) -> None:
+        """``gpio mode|set <pin> <0|1>`` (cli_command_gpio.c); the debug pins are there, as with ``sysctl debug 1``."""
+        words = args.split()
+        if len(words) != 3 or words[0] not in ("mode", "set") or words[2] not in ("0", "1"):
+            self._emit_text("Usage:\r\ngpio <cmd> <args>\r\n")
+            return
+        what, pin, value = words
+        if what == "mode":
+            question, result = "Changing this pin mode", ("input", "output (low)")[int(value)]
+            result = f"Pin {pin} is now an {result}"
+        else:
+            question, result = "Setting this pin", f"Pin {pin} => {value}"
+        if pin not in _DEBUG_PINS:
+            self._emit_text(result)
+            return
+        self._emit_text(f"{question} may damage hardware. Are you sure you want to continue? (y/n)?\r\n")
+        self._yes_no(lambda yes: self._emit_text(result if yes else "Cancelled.\r\n"))
+
+    def _yes_no(self, then: Callable[[bool], None]) -> None:
+        """Wait for one character, as ``getchar()`` does after a question; ``y`` is yes."""
+
+        def answer(byte: int) -> None:
+            then(byte in (ord("y"), ord("Y")))
+            if self._mode == "cli":
+                self._emit(PROMPT)
+
+        self._yn_handler = answer
+        self._mode = "yn"
+
+    def _ask_format(self) -> None:
+        """``storage format /ext`` (storage_cli.c)."""
+
+        def format_card(yes: bool) -> None:
+            if not yes:
+                self._emit_text("Cancelled.\r\n")
+                return
+            self._emit_text("Formatting, please wait...\r\n")
+            for path in sorted((p for p in self.fs if p.startswith("/ext/")), key=len, reverse=True):
+                self.fs.pop(path, None)
+            self._emit_text("SD card was successfully formatted.\r\n")
+
+        self._emit_text("Formatting SD card, All data will be lost! Are you sure (y/n)?\r\n")
+        self._yes_no(format_card)
+
+    def _start_typing(self, path: str) -> None:
+        """``storage write``: what is typed until Ctrl+C goes into the file."""
+        self._raw_path = path
+        self._typed.clear()
+        self._emit_text("Just write your text data. New line by Ctrl+Enter, exit by Ctrl+C.\r\n")
+        self._mode = "text"
+
+    def _cmd_log(self, args: str) -> None:
+        if args and args not in ("error", "warn", "info", "default", "debug", "trace"):
+            self._emit_text("<log> \u2014 start logging using the current level from the system settings\r\n")
+            return
         self._emit_text(
             "Current log level: default\r\nUse <log ?> to list available log levels\r\nPress CTRL+C to stop...\r\n"
         )
         self._mode = "log"
-        self._log_next = time.monotonic() + _LOG_INTERVAL
+        self._log_next = time.perf_counter() + _LOG_INTERVAL
 
     def _cmd_input(self, args: str) -> None:
         parts = args.split()
@@ -1854,6 +2420,17 @@ class FakeFlipper:
                 err(ERROR_STORAGE_DENIED)
             else:
                 self._emit(f"Size: {len(data)}\r\n".encode() + data + b"\r\n")
+        elif sub == "format":
+            if path == "/ext":
+                self._ask_format()
+            else:
+                self._emit_text("Storage error: not implemented\r\n")
+        elif sub == "write":
+            status = self._fs_check_parent(path)
+            if status != OK:
+                err(status)
+                return
+            self._start_typing(path)
         elif sub == "write_chunk":
             if len(parts) < 3 or not parts[2].isdigit():
                 self._emit_text(usage)
@@ -1909,8 +2486,12 @@ class FakeFlipper:
     # ================================================================== GUI glue
     def _ui_input(self, key: int, type_: int) -> None:
         was_locked = self.ui.locked
+        if self.pin_locked and was_locked:
+            return  # the arrows enter the PIN; see pin_unlock()
         if self.ui.input(key, type_):
             self._redraw()
+        self._app_changed()
+        self._cond.notify_all()
         if was_locked and not self.ui.locked:
             self._desktop_status_changed()
 
@@ -1921,12 +2502,10 @@ class FakeFlipper:
 
     def _send_frame(self) -> None:
         self.frames_sent += 1
-        self._send(
-            flipper_pb2.Main(
-                command_id=0,
-                gui_screen_frame=gui_pb2.ScreenFrame(data=self.ui.frame_bytes(), orientation=self.orientation),
-            )
-        )
+        screen_frame = gui_pb2.ScreenFrame(data=self.ui.frame_bytes(), orientation=self.orientation)
+        if self.model is not None:
+            self.model.color_frame(screen_frame)
+        self._send(flipper_pb2.Main(command_id=0, gui_screen_frame=screen_frame))
 
     def _set_locked(self, value: bool) -> None:
         if self.ui.locked == value:
@@ -1941,6 +2520,8 @@ class FakeFlipper:
 
     def _loader_start(self, name: str, args: str, *, rpc: bool) -> tuple[int, str]:
         """loader_do_start_by_name(): returns (rpc status, CLI message)."""
+        if self.model is not None:
+            return self.model.loader_start(name, args, rpc=rpc)
         if self.ui.running_app is not None:
             return ERROR_APP_SYSTEM_LOCKED, f'Loader is locked, please close the "{self.ui.running_app}" first'
         known = (
@@ -1958,7 +2539,10 @@ class FakeFlipper:
 
     def _exit_app(self) -> None:
         was_rpc = self.ui.rpc_app
+        if self.model is not None:
+            self.model.end_scene()
         self.ui.exit_app()
+        self._app_changed()
         self._redraw()
         if was_rpc and self._mode in ("rpc", "rpc_closing"):
             self._send(
@@ -1967,6 +2551,11 @@ class FakeFlipper:
                     app_state_response=application_pb2.AppStateResponse(state=application_pb2.APP_CLOSED),
                 )
             )
+
+    def _app_changed(self) -> None:
+        """An app may have opened or closed."""
+        if self.model is not None:
+            self.model.app_changed()
 
     # ================================================================== RPC core
     def _reset_rpc_state(self) -> None:
@@ -1986,7 +2575,10 @@ class FakeFlipper:
         self._rpc_buf.clear()
         self.ui.ongoing_input = 0
         if self.ui.rpc_app:
+            if self.model is not None:
+                self.model.end_scene()
             self.ui.exit_app()
+            self._app_changed()
 
     def _send(self, main: flipper_pb2.Main) -> None:
         if self._mode not in ("rpc", "rpc_closing"):
@@ -2033,6 +2625,8 @@ class FakeFlipper:
                 self._decode_error(f"parse failed: {exc}")
                 return
             if msg.WhichOneof("content") is None:
+                if self.model is not None and self.model.added_request(msg):
+                    continue
                 self._decode_error("no content")
                 return
             overflow = self._static_string_overflow(msg)
@@ -2042,9 +2636,7 @@ class FakeFlipper:
                 return
             if self.response_delay > 0:
                 gen = self._gen
-                end = time.monotonic() + self.response_delay
-                while (remaining := end - time.monotonic()) > 0 and not self._stop:
-                    self._cond.wait(remaining)
+                self._pause(self.response_delay)
                 if gen != self._gen or self._mode != "rpc":
                     return
             self.rpc_requests.append(msg)
@@ -2054,9 +2646,7 @@ class FakeFlipper:
             try:
                 self._dispatch(msg)
             except _Crash as exc:
-                self.crashes.append(str(exc))
-                logger.error("fake: firmware crash: %s", exc)
-                self._vanish(f"crash: {exc}")
+                self._crash(str(exc))
                 return
         if self._mode == "rpc_closing":
             # bytes after stop_session in the same chunk were fed to the dying session
@@ -2083,7 +2673,7 @@ class FakeFlipper:
         assert which is not None
         if which.startswith("storage_") and which != "storage_write_request":
             self._storage_reset_state()
-        handler = getattr(self, f"_rpc_{which}", None)
+        handler = getattr(self.model, f"rpc_{which}", None) or getattr(self, f"_rpc_{which}", None)
         if handler is None:
             self._reply(req, ERROR_NOT_IMPLEMENTED)
             return
@@ -2103,7 +2693,7 @@ class FakeFlipper:
         self._reply(req, system_ping_response=system_pb2.PingResponse(data=req.system_ping_request.data))
 
     def _rpc_system_device_info_request(self, req: flipper_pb2.Main) -> None:
-        entries = _info_entries(self.name, "_", self.fork)
+        entries = self._device_info("_")
         for i, (key, value) in enumerate(entries):
             self._reply(
                 req,
@@ -2126,7 +2716,7 @@ class FakeFlipper:
             raise _Crash("property_get with empty key (NULL string -> strlen hard fault)")
         top, _, sub = key.partition(".")
         if top == "devinfo":
-            entries = _info_entries(self.name, ".", self.fork)
+            entries = self._device_info(".")
         elif top == "pwrinfo":
             entries = _power_entries(".")
         elif top == "pwrdebug":
@@ -2190,8 +2780,10 @@ class FakeFlipper:
 
     def _rpc_system_update_request(self, req: flipper_pb2.Main) -> None:
         path = self._norm(req.system_update_request.update_manifest)
-        ok = self.fs.get(path) is not None
-        code = 0 if ok else 1  # UpdateResultCode OK / ManifestPathInvalid
+        code = 0 if self.fs.get(path) is not None else 1  # UpdateResultCode OK / ManifestPathInvalid
+        if self.update_result is not None:
+            code = self.update_result
+        ok = code == 0
         self._reply(
             req,
             OK if ok else ERROR_INVALID_PARAMETERS,
@@ -2215,6 +2807,9 @@ class FakeFlipper:
         if path not in ("/int", "/ext"):
             self._reply(req, ERROR_STORAGE_INVALID_NAME)
             return
+        if not self._sd_card:
+            self._reply(req, ERROR_STORAGE_NOT_READY)
+            return
         total, free = self._fs_info(path)
         self._reply(req, storage_info_response=storage_pb2.InfoResponse(total_space=total, free_space=free))
 
@@ -2229,13 +2824,11 @@ class FakeFlipper:
         self._reply(req, storage_timestamp_response=storage_pb2.TimestampResponse(timestamp=self.mtimes.get(path, 0)))
 
     def _rpc_storage_stat_request(self, req: flipper_pb2.Main) -> None:
-        raw = req.storage_stat_request.path
-        if raw == "/":
-            root = storage_pb2.File(type=storage_pb2.File.DIR)
-            self._reply(req, storage_stat_response=storage_pb2.StatResponse(file=root))
-            return
-        path = self._norm(raw)
+        path = self._norm(req.storage_stat_request.path)
         status = self._path_status(path)
+        if status == OK and path == "/ext":
+            # f_stat() of the card's root folder is FR_INVALID_NAME (ff.c); /int is a folder on the card.
+            status = ERROR_STORAGE_INVALID_NAME
         if status == OK and path not in self.fs:
             status = ERROR_STORAGE_NOT_EXIST
         if status != OK:
@@ -2325,8 +2918,13 @@ class FakeFlipper:
             self._write_state = (req.command_id, path)
         _, path = self._write_state
         if r.HasField("file") and r.file.data:
-            self.fs[path] = (self.fs.get(path) or b"") + r.file.data
+            fits = min(len(r.file.data), self._room())
+            self.fs[path] = (self.fs.get(path) or b"") + r.file.data[:fits]
             self._touch(path)
+            if fits < len(r.file.data):  # a full card: f_write() writes what fits and reports no error
+                self._write_state = None
+                self._reply(req, ERROR_STORAGE_INTERNAL)
+                return
         if not req.has_next:
             self._write_state = None
             self._reply(req)
@@ -2371,6 +2969,7 @@ class FakeFlipper:
         if status == OK:
             status = self._path_status(new)
         if status == OK:
+            self._pause(self.rename_delay)
             status = self._fs_rename(old, new)
         self._reply(req, status)
 
@@ -2463,9 +3062,7 @@ class FakeFlipper:
             self._reply(req, self.app_start_status)
             return
         status, _ = self._loader_start(r.name, args, rpc=rpc)
-        end = time.monotonic() + self.app_start_delay
-        while (remaining := end - time.monotonic()) > 0 and not self._stop:
-            self._cond.wait(remaining)  # frames still flow; other requests wait their turn
+        self._pause(self.app_start_delay)  # frames still flow; other requests wait their turn
         self._reply(req, status)
         if status == OK and rpc:
             # the app registers its RPC callback and announces itself with id 0
@@ -2583,6 +3180,7 @@ class FakeFlipper:
 
     def _rpc_desktop_unlock_request(self, req: flipper_pb2.Main) -> None:
         self._reply(req)
+        self.pin_unlock()
         self._set_locked(False)
 
     def _rpc_desktop_status_subscribe_request(self, req: flipper_pb2.Main) -> None:
@@ -2663,8 +3261,26 @@ class FakeFlipper:
         self._reply(req)
 
     # ================================================================== RTC / reset
+    def advance_clock(self, seconds: int) -> None:
+        """Move the Flipper's clock forward (or back)."""
+        with self._cond:
+            self._set_rtc(self._now()[0] + _dt.timedelta(seconds=seconds), 0)
+
+    @property
+    def clock_stopped(self) -> bool:
+        """True: the Flipper's clock stands still, so that everything happens in the same second."""
+        return self._clock_stopped
+
+    @clock_stopped.setter
+    def clock_stopped(self, value: bool) -> None:
+        with self._cond:
+            dt, weekday = self._now()
+            self._clock_stopped = value
+            self._set_rtc(dt, weekday)
+
     def _now(self) -> tuple[_dt.datetime, int]:
-        dt = self._rtc_base + _dt.timedelta(seconds=int(time.monotonic() - self._rtc_mono))
+        elapsed = 0 if self._clock_stopped else int(time.perf_counter() - self._rtc_mono)
+        dt = self._rtc_base + _dt.timedelta(seconds=elapsed)
         days = (dt.date() - self._rtc_base.date()).days
         wd = (self._rtc_weekday - 1 + days) % 7 + 1
         return dt, wd
@@ -2672,9 +3288,16 @@ class FakeFlipper:
     def _set_rtc(self, dt: _dt.datetime, weekday: int) -> None:
         self._rtc_base = dt
         self._rtc_weekday = weekday if 1 <= weekday <= 7 else dt.isoweekday()
-        self._rtc_mono = time.monotonic()
+        self._rtc_mono = time.perf_counter()
 
     def _factory_reset(self) -> None:
+        if self.model is not None:
+            # storage_ext.c: the folder behind /int is deleted when the card is mounted again
+            status, root = self.model.card.resolve("/int")
+            if status == OK:
+                self.model.card.remove_tree(root)
+            self._vanish("factory reset")
+            return
         for path in [p for p in self.fs if p.startswith("/int/")]:
             del self.fs[path]
             self.mtimes.pop(path, None)
@@ -2685,7 +3308,7 @@ class FakeFlipper:
         self.fs.clear()
         self.mtimes.clear()
         for d in (
-            "/int",
+            *(("/int",) if self.model is None else ()),
             "/ext",
             "/ext/subghz",
             "/ext/infrared",
@@ -2697,7 +3320,8 @@ class FakeFlipper:
             "/ext/update",
         ):
             self.fs[d] = None
-        self.fs["/int/.desktop.settings"] = b"\x00" * 32
+        if self.model is None:
+            self.fs["/int/.desktop.settings"] = b"\x00" * 32
         self.fs["/ext/subghz/Garage.sub"] = (
             b"Filetype: Flipper SubGhz Key File\nVersion: 1\nFrequency: 433920000\n"
             b"Preset: FuriHalSubGhzPresetOok650Async\nProtocol: Princeton\nBit: 24\n"
@@ -2708,12 +3332,27 @@ class FakeFlipper:
             b"address: 04 00 00 00\ncommand: 08 00 00 00\n"
         )
         self.fs["/ext/badusb/demo.txt"] = b"REM fake\nSTRING hello\n"
+        if self.model is not None:
+            self.model.fill_card()
+            self.model.card.timestamp = 1767268800
+            return
         for p in self.fs:
             self.mtimes[p] = 1767268800  # 2026-01-01T12:00:00Z
 
-    def _touch(self, path: str) -> None:
+    def _timestamp(self) -> int:
+        """The clock in seconds, as in the storage timestamps."""
         dt, _ = self._now()
-        self.mtimes[path] = int(dt.replace(tzinfo=_dt.UTC).timestamp())
+        return int(dt.replace(tzinfo=_dt.UTC).timestamp())
+
+    def _touch(self, path: str) -> None:
+        if self.model is None:
+            self.mtimes[path] = self._timestamp()
+
+    def _room(self) -> int:
+        """Free bytes on the SD card; without :attr:`card_size` it is never full."""
+        if self._card_size is None:
+            return _EXT_TOTAL
+        return self._fs_info("/ext")[1]
 
     @staticmethod
     def _valid_prefix(path: str) -> bool:
@@ -2741,7 +3380,7 @@ class FakeFlipper:
             return ERROR_STORAGE_INVALID_NAME
         if len(path) > 255:
             return ERROR_STORAGE_INVALID_NAME
-        return OK
+        return OK if self._sd_card else ERROR_STORAGE_NOT_READY
 
     def _fs_check_parent(self, path: str) -> int:
         parent = path.rsplit("/", 1)[0]
@@ -2769,7 +3408,9 @@ class FakeFlipper:
         return OK, out
 
     def _fs_info(self, path: str) -> tuple[int, int]:
-        total = _INT_TOTAL if path == "/int" else _EXT_TOTAL
+        if self.model is not None:
+            return self.model.card.total_space, self.model.card.free_space
+        total = _INT_TOTAL if path == "/int" else self._card_size or _EXT_TOTAL
         used = sum(len(v) for p, v in self.fs.items() if v is not None and p.startswith(path + "/"))
         return total, max(0, total - used)
 

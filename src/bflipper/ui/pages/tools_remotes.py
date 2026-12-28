@@ -12,7 +12,7 @@ from collections.abc import Callable
 from typing import Any, TypeVar
 
 from PySide6.QtCore import QPoint, QSize, Qt, Signal
-from PySide6.QtGui import QFont, QIcon, QKeySequence, QMouseEvent, QPainter, QPaintEvent, QPalette, QPixmap, QShortcut
+from PySide6.QtGui import QFont, QIcon, QMouseEvent, QPainter, QPaintEvent, QPalette, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QGridLayout,
@@ -30,12 +30,14 @@ from PySide6.QtWidgets import (
 
 from bflipper.core.cloud.infrared import DATA_NOTICE, Brand, Category, InfraredApi, IrFile, brand_sections
 from bflipper.core.qt_bridge import error_text
+from bflipper.ui import shortcuts
 from bflipper.ui.pages import tools_common
 from bflipper.ui.pages._base import AppContext
 from bflipper.ui.pages.tools_remote_grid import icon_path, render_svg, tint
 from bflipper.ui.pages.tools_remote_setup import RemoteScreen, WizardScreen
 from bflipper.ui.theme import Colors
 from bflipper.ui.widgets.layout import card, label
+from bflipper.ui.widgets.search_keys import SearchKeys
 
 __all__ = [
     "BrandsScreen",
@@ -287,9 +289,9 @@ class BrandsScreen(_Loader):
         self.search.setPlaceholderText("Brand name")
         self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(self._filter)
-        self.search.setToolTip("Search brands (Ctrl+F)")
+        self.search.setToolTip(shortcuts.with_keys("Search brands", "tools.search"))
         layout.addWidget(self.search)
-        find = QShortcut(QKeySequence.StandardKey.Find, self)
+        find = QShortcut(shortcuts.first("tools.search"), self)
         find.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         find.activated.connect(self._focus_search)
         layout.addWidget(self.message)
@@ -298,6 +300,7 @@ class BrandsScreen(_Loader):
         self.list.setSpacing(1)
         self.list.itemActivated.connect(lambda _item: self._emit(self.wizard))
         self.list.currentItemChanged.connect(lambda *_: self._update())
+        SearchKeys(self.search, [self.list], lambda: self._emit(self.wizard))
         self.rail = LetterRail()
         self.rail.picked.connect(self.jump_to)
         rows = QHBoxLayout()
@@ -305,7 +308,8 @@ class BrandsScreen(_Loader):
         rows.addWidget(self.list, 1)
         rows.addWidget(self.rail)
         layout.addLayout(rows, 1)
-        layout.addWidget(label("Double-click a brand or press Enter to find your remote.", "muted"))
+        how = f"Double-click a brand or press {shortcuts.key_name('Return')} to find your remote."
+        layout.addWidget(label(how, "muted"))
         actions = QHBoxLayout()
         self.wizard_button = QPushButton("Find my remote")
         self.wizard_button.setProperty("primary", True)
@@ -409,10 +413,10 @@ class FilesScreen(_Loader):
         self.search = QLineEdit()
         self.search.setPlaceholderText("Remote name")
         self.search.setClearButtonEnabled(True)
-        self.search.setToolTip("Search remotes (Ctrl+F)")
+        self.search.setToolTip(shortcuts.with_keys("Search remotes", "tools.search"))
         self.search.textChanged.connect(self._filter)
         layout.addWidget(self.search)
-        find = QShortcut(QKeySequence.StandardKey.Find, self)
+        find = QShortcut(shortcuts.first("tools.search"), self)
         find.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         find.activated.connect(self._focus_search)
         layout.addWidget(self.message)
@@ -420,6 +424,7 @@ class FilesScreen(_Loader):
         self.list = QListWidget()
         self.list.itemActivated.connect(self._activated)
         self.list.currentItemChanged.connect(lambda *_: self._update())
+        SearchKeys(self.search, [self.list], lambda: self._activated(self.list.currentItem()))
         layout.addWidget(self.list, 1)
         self.open_button = QPushButton("Open")
         self.open_button.setProperty("primary", True)

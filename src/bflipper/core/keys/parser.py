@@ -21,6 +21,15 @@ __all__ = [
 
 MIFARE_CLASSIC = "Mifare Classic"
 _NFC_EDITABLE_VERSIONS = (2, 3, 4)
+_SUBGHZ_PRESET_PREFIX = "FuriHalSubGhzPreset"
+#: Sub-GHz modulation as the Flipper's own menus name it, by the preset in the file.
+_SUBGHZ_PRESETS = {
+    "Ook270Async": "AM270",
+    "Ook650Async": "AM650",
+    "2FSKDev238Async": "FM238",
+    "2FSKDev12KAsync": "FM12K",
+    "2FSKDev476Async": "FM476",
+}
 
 
 @dataclass(frozen=True)
@@ -85,6 +94,21 @@ def _rows(*items: tuple[str, str | None]) -> list[tuple[str, str]]:
     return [(label, value) for label, value in items if value is not None]
 
 
+def _frequency(value: str | None) -> str | None:
+    """``"433.92 MHz"`` for ``"433920000"``; other text as it is."""
+    if value is None or not (value.isascii() and value.isdigit()):
+        return value
+    return f"{f'{int(value) / 1_000_000:.6f}'.rstrip('0').rstrip('.')} MHz"
+
+
+def _preset(value: str | None) -> str | None:
+    """``"AM650"`` for ``"FuriHalSubGhzPresetOok650Async"``, without the prefix for presets we do not know."""
+    if value is None:
+        return None
+    short = value.removeprefix(_SUBGHZ_PRESET_PREFIX)
+    return _SUBGHZ_PRESETS.get(short, short)
+
+
 def parse_key(path: FlipperFilePath, content: bytes, *, shadow: bytes | None = None) -> ParsedKey:
     """Parse a key file.
 
@@ -103,11 +127,19 @@ def parse_key(path: FlipperFilePath, content: bytes, *, shadow: bytes | None = N
     if key_type is KeyType.SUB_GHZ:
         protocol = values.get("Protocol")
         total = raw_total_time_ms(pairs) if (protocol or "").lower() == "raw" else None
-        rows = _rows(("Protocol", protocol), ("Key", values.get("Key")))
+        rows = _rows(
+            ("Protocol", protocol),
+            ("Key", values.get("Key")),
+            ("Bits", values.get("Bit")),
+            ("Frequency", _frequency(values.get("Frequency"))),
+            ("Modulation", _preset(values.get("Preset"))),
+        )
         return ParsedKey(name, key_type, protocol, rows, pairs, total_time_ms=total)
     if key_type in (KeyType.RFID, KeyType.I_BUTTON):
-        key_kind = values.get("Key type")
-        rows = _rows(("Key Type", key_kind), ("Data", values.get("Data")))
+        # iButton files of version 2, which every current firmware writes, name the kind "Protocol"
+        # and the number of Dallas keys "Rom Data" (lib/ibutton/ibutton_protocols.c).
+        key_kind = values.get("Key type") or values.get("Protocol")
+        rows = _rows(("Key Type", key_kind), ("Data", values.get("Data") or values.get("Rom Data")))
         return ParsedKey(name, key_type, key_kind, rows, pairs)
     if key_type is KeyType.INFRARED:
         protocol = values.get("protocol")

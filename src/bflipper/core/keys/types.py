@@ -57,9 +57,10 @@ class KeyType(Enum):
 
     @classmethod
     def from_extension(cls, extension: str) -> KeyType | None:
-        """The key type of a file extension (``"nfc"``), or ``None``."""
+        """The key type of a file extension (``"nfc"``, in any letter case as on the Flipper), or ``None``."""
+        wanted = extension.lower()
         for key_type in cls:
-            if key_type.extension == extension:
+            if key_type.extension == wanted:
                 return key_type
         return None
 
@@ -82,7 +83,8 @@ class FileType(IntEnum):
 
     @classmethod
     def from_extension(cls, extension: str) -> FileType:
-        """``SHADOW_NFC`` for ``shd``, ``UI_INFRARED`` for ``irui``, ``KEY`` for key extensions."""
+        """``SHADOW_NFC`` for ``shd``, ``UI_INFRARED`` for ``irui``, ``KEY`` for key extensions (any letter case)."""
+        extension = extension.lower()
         if extension == SHADOW_EXTENSION:
             return cls.SHADOW_NFC
         if extension == UI_INFRARED_EXTENSION:
@@ -168,9 +170,14 @@ class FlipperFilePath:
         return self.path_to_key
 
 
-def filter_key_name(name: str) -> str:
-    """Drop characters the Flipper does not allow in key names and cut to 21 characters."""
-    return "".join(ch for ch in name if ch in _NAME_SYMBOLS)[:MAX_KEY_NAME_LENGTH]
+def filter_key_name(name: str, *, limit: int = MAX_KEY_NAME_LENGTH, keep: str = "") -> str:
+    """Drop characters the Flipper's keyboard does not have and cut to ``limit`` characters.
+
+    Files may have longer names and other characters: the Flipper itself names Sub-GHz captures
+    ``SubGHz-2026_12_26-12_00``. For the name of such a key pass its length as ``limit`` and the
+    name itself as ``keep`` (characters that stay allowed).
+    """
+    return "".join(ch for ch in name if ch in _NAME_SYMBOLS or ch in keep)[:limit]
 
 
 def filter_note(note: str) -> str:

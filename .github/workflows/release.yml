@@ -4,8 +4,8 @@ name: Release
 #
 #   git tag v0.2.0 && git push origin v0.2.0
 #
-# A release has five files and SHA256SUMS.txt. From a private repository (a private fork) it
-# has three: the macOS builds are left out, see "Choose the systems to build for" below.
+# A release has six files and SHA256SUMS.txt. From a private repository (a private fork) it
+# has four: the macOS builds are left out, see "Choose the systems to build for" below.
 #
 # The tag must be "v" plus __version__ in src/bflipper/__init__.py, a plain X.Y.Z: the in-app
 # update check compares these numbers alone, so a 0.2.0rc1 would never be offered 0.2.0.
@@ -99,11 +99,12 @@ jobs:
           fi
           echo "private=$private" >>"$GITHUB_OUTPUT"
 
-      # The rows of the build job. All five files are built, and a macOS build that fails
+      # The rows of the build job. All six files are built, and a macOS build that fails
       # blocks the release. In a private repository, where a minute on macOS takes about ten
       # times as much of the monthly runner allowance as a minute on Linux, the macOS builds,
-      # which are untested, are left out and a release has three files. GitHub reports with
-      # every run whether the repository is private.
+      # which are untested, are left out and a release has four files. A minute on Linux for
+      # ARM64 takes no more of it than one on Linux for x86_64, so that build is made. GitHub
+      # reports with every run whether the repository is private.
       - name: Choose the systems to build for
         id: builds
         shell: bash
@@ -117,6 +118,9 @@ jobs:
           # Oldest supported image, so the AppImage links against the oldest glibc and still
           # runs on newer distributions.
           rows+=("$(row ubuntu-22.04 linux dist/bFlipper/bFlipper folder)")
+          # The same for ARM64, where the oldest image that will do is a newer one: the
+          # PySide6 wheel for it is built on Ubuntu 24.04 and needs that glibc, or almost.
+          rows+=("$(row ubuntu-24.04-arm linux-arm64 dist/bFlipper/bFlipper folder)")
           if [ "$PRIVATE" != "true" ]; then
             app=dist/bFlipper.app/Contents/MacOS/bFlipper
             rows+=("$(row macos-15 macos-arm64 "$app" macos-app)")
@@ -194,8 +198,9 @@ jobs:
       # out of the bundle, whatever else this machine has installed. GTK is
       # not installed here: Qt's GTK theme plugin comes with PySide6, and
       # the GTK it uses is the one of the desktop the AppImage runs on.
+      # fuse3 lets the AppImage mount itself on this machine.
       - name: Install the libraries the AppImage bundles
-        if: matrix.target == 'linux'
+        if: startsWith(matrix.target, 'linux')
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -204,7 +209,7 @@ jobs:
             libxcb-xinerama0 libxcb-xkb1 libxkbcommon-x11-0 \
             libegl1 libgl1 libfontconfig1 libglib2.0-0 libx11-6 libx11-xcb1 \
             libdbus-1-3 desktop-file-utils \
-            libwayland-client0 libwayland-cursor0 libwayland-egl1
+            libwayland-client0 libwayland-cursor0 libwayland-egl1 fuse3
 
       - name: Build the bundle
         run: uv run --no-sync pyinstaller --noconfirm --clean packaging/bflipper.spec
@@ -255,35 +260,45 @@ jobs:
       # --- Linux: an AppImage ----------------------------------------------
       # appimagetool and the runtime it embeds are fixed releases, checked by
       # their SHA-256, so the program that starts on a user's machine is the
-      # one that was tested.
+      # one that was tested. Each architecture has its own pair of files, and
+      # each step below asks the machine which one it is (x86_64, aarch64).
       - name: Build the AppImage
-        if: matrix.target == 'linux'
+        if: startsWith(matrix.target, 'linux')
         run: |
+          arch="$(uname -m)"
           tools="$RUNNER_TEMP/appimage"
           mkdir -p "$tools"
-          curl -fsSL -o "$tools/appimagetool" \
-            https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
-          curl -fsSL -o "$tools/runtime-x86_64" \
-            https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
-          sha256sum -c - <<SUMS
-          ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  $tools/appimagetool
-          2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  $tools/runtime-x86_64
+          curl -fsSL -o "$tools/appimagetool-$arch" \
+            "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-$arch.AppImage"
+          curl -fsSL -o "$tools/runtime-$arch" \
+            "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-$arch"
+          cat >"$tools/SUMS" <<'SUMS'
+          ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  appimagetool-x86_64
+          2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  runtime-x86_64
+          f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158  appimagetool-aarch64
+          00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444  runtime-aarch64
           SUMS
+          for tool in appimagetool runtime; do
+            # A name that is not in the list leaves nothing to check, which is an error too.
+            (cd "$tools" && grep "  $tool-$arch\$" SUMS | sha256sum -c -)
+          done
+          mv "$tools/appimagetool-$arch" "$tools/appimagetool"
           chmod +x "$tools/appimagetool"
-          PATH="$tools:$PATH" APPIMAGE_RUNTIME="$tools/runtime-x86_64" \
-            packaging/linux/build-appimage.sh "$VERSION"
+          PATH="$tools:$PATH" APPIMAGE_RUNTIME="$tools/runtime-$arch" \
+            packaging/linux/build-appimage.sh "$VERSION" "$arch"
           mkdir -p dist/installer
           mv dist/*.AppImage dist/installer/
 
       # Once unpacked, as on a system without FUSE, and once mounted by the
       # runtime that was embedded above.
       - name: Start the AppImage
-        if: matrix.target == 'linux'
+        if: startsWith(matrix.target, 'linux')
         timeout-minutes: 10
         run: |
-          appimage="dist/installer/bFlipper-$VERSION-x86_64.AppImage"
+          appimage="dist/installer/bFlipper-$VERSION-$(uname -m).AppImage"
           python packaging/smoke_test.py bundle "$appimage" --version "$VERSION" --kind appimage --extract
           python packaging/smoke_test.py bundle "$appimage" --version "$VERSION" --kind appimage
+          python packaging/smoke_test.py cli "$appimage" --version "$VERSION"
 
       # The build machine has the libraries of Qt's xcb plugin, a user's desktop
       # may not. This system has an X server and what the AppImage leaves to
@@ -292,19 +307,24 @@ jobs:
       # X11 window with what it carries, and the plugin must find every
       # library it links against. The system says it is a GNOME desktop and
       # has no GTK: Qt cannot load its GTK theme plugin and must go on
-      # without it.
+      # without it. It is the Ubuntu the AppImage was built on, the oldest it
+      # is meant for.
       - name: Start the AppImage on a bare system
-        if: matrix.target == 'linux'
+        if: startsWith(matrix.target, 'linux')
         timeout-minutes: 15
         run: |
           out="$RUNNER_TEMP/bare"
           mkdir -p "$out"
+          case "$(uname -m)" in
+            aarch64) image=ubuntu:24.04 ;;
+            *) image=ubuntu:22.04 ;;
+          esac
           docker run --rm -i -e VERSION -v "$PWD/dist/installer:/in:ro" -v "$out:/out" \
-            ubuntu:22.04 bash -euo pipefail -s <<'CONTAINER'
+            "$image" bash -euo pipefail -s <<'CONTAINER'
           export DEBIAN_FRONTEND=noninteractive
           apt-get update -qq
           apt-get install -y -qq xvfb libgl1 libegl1 libfontconfig1 libglib2.0-0 libx11-6 libx11-xcb1 libdbus-1-3 libwayland-client0 libwayland-cursor0 libwayland-egl1 >/dev/null
-          cp "/in/bFlipper-$VERSION-x86_64.AppImage" /tmp/bFlipper.AppImage
+          cp "/in/bFlipper-$VERSION-$(uname -m).AppImage" /tmp/bFlipper.AppImage
           chmod +x /tmp/bFlipper.AppImage
           cd /tmp
           code=0
@@ -328,6 +348,27 @@ jobs:
           python packaging/smoke_test.py report "$out/report.json" --version "$VERSION" --kind appimage \
             --theme-plugin none
 
+      # Debian 11 (x86_64) and Debian 12 (ARM64) are older than the AppImage
+      # allows. It must say which glibc it needs, not end with an error of the
+      # loader.
+      - name: Start the AppImage on a system that is too old
+        if: startsWith(matrix.target, 'linux')
+        timeout-minutes: 10
+        run: |
+          case "$(uname -m)" in
+            aarch64) image=debian:12 ;;
+            *) image=debian:11 ;;
+          esac
+          code=0
+          docker run --rm -v "$PWD/dist/installer:/in:ro" "$image" \
+            "/in/bFlipper-$VERSION-$(uname -m).AppImage" --appimage-extract-and-run --self-test \
+            >"$RUNNER_TEMP/old.txt" 2>&1 || code=$?
+          cat "$RUNNER_TEMP/old.txt"
+          if [ "$code" -ne 1 ] || ! grep -Eq "needs glibc [0-9.]+ or newer" "$RUNNER_TEMP/old.txt"; then
+            echo "::error::exit code $code, and no word about the glibc this system lacks"
+            exit 1
+          fi
+
       # The AppImage is built on the oldest supported system and must also
       # work with the libraries of a current one: its own C++ runtime, glib,
       # fontconfig, GTK and OpenGL drivers are newer than anything the
@@ -337,7 +378,7 @@ jobs:
       # drivers and GTK of this system must still load next to the libraries
       # the AppImage carries.
       - name: Start the AppImage on a current distribution
-        if: matrix.target == 'linux'
+        if: startsWith(matrix.target, 'linux')
         timeout-minutes: 15
         run: |
           out="$RUNNER_TEMP/current"
@@ -345,7 +386,7 @@ jobs:
           docker run --rm -i -e VERSION -v "$PWD/dist/installer:/in:ro" -v "$out:/out" \
             fedora:latest bash -euo pipefail -s <<'CONTAINER'
           dnf install -y -q xorg-x11-server-Xvfb mesa-libGL mesa-libEGL mesa-dri-drivers fontconfig dejavu-sans-fonts glib2 libX11 libX11-xcb dbus-libs libwayland-client libwayland-cursor libwayland-egl gtk3 >/dev/null
-          cp "/in/bFlipper-$VERSION-x86_64.AppImage" /tmp/bFlipper.AppImage
+          cp "/in/bFlipper-$VERSION-$(uname -m).AppImage" /tmp/bFlipper.AppImage
           chmod +x /tmp/bFlipper.AppImage
           cd /tmp
           code=0
@@ -423,13 +464,13 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      # Shipped copies find their download by these exact names. All five are required,
+      # Shipped copies find their download by these exact names. All six are required,
       # except from a private repository, where the version job left the macOS builds out.
       - name: Check the file names
         working-directory: artifacts
         shell: bash
         run: |
-          names=(windows-setup.exe windows-portable.zip x86_64.AppImage)
+          names=(windows-setup.exe windows-portable.zip x86_64.AppImage aarch64.AppImage)
           if [ "$PRIVATE" != "true" ]; then
             names+=(macos-arm64.dmg macos-x86_64.dmg)
           fi

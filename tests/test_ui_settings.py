@@ -8,14 +8,13 @@ from __future__ import annotations
 
 import datetime as _dt
 import threading
-import time
 import zipfile
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
-from helpers import USB
+from helpers import USB, wait_until
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QPushButton
@@ -46,16 +45,6 @@ from bflipper.ui.pages.settings._widgets import Row
 from bflipper.ui.theme import ThemeManager
 
 BLE = SavedDevice("ble", "80:E1:26:00:00:01", "Juniper")
-
-
-def wait_until(predicate: Callable[[], Any], timeout: float = 10.0) -> None:
-    """Process Qt events until ``predicate()`` is true."""
-    deadline = time.monotonic() + timeout
-    while not predicate():
-        if time.monotonic() > deadline:
-            raise AssertionError("condition not met in time")
-        QApplication.processEvents()
-        time.sleep(0.005)  # QTest.qWait keeps the GIL and slows the device worker
 
 
 @pytest.fixture(scope="module")

@@ -32,7 +32,7 @@ def fake() -> Iterator[FakeFlipper]:
 @pytest.fixture
 def transport(fake: FakeFlipper) -> Iterator[FlipperTransport]:
     """An opened ``FlipperTransport`` talking to ``fake`` (closed at teardown)."""
-    t = FlipperTransport(port="fake", serial_factory=lambda _port: fake)
+    t = FlipperTransport(port="fake", serial_factory=fake.open_port)
     t.open()
     try:
         yield t

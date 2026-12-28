@@ -12,7 +12,9 @@ Ported from the Android app (MIT), ``components/faphub/installation``:
 Forks such as Momentum ship apps as ``.fap`` files in ``/ext/apps/<category>/`` without a
 manifest. Such a file is "bundled": an install never replaces it unless the caller passes a
 ``backup`` file, which gets the original first, and :func:`uninstall` puts the backup back.
-Android overwrites these files silently.
+Android overwrites these files silently. A firmware update writes the firmware's own ``.fap``
+files again and leaves the manifests alone, so a backup can be older than what is on the
+Flipper. A small record beside the backup (:class:`_BackupRecord`) tells whose file is there.
 
 Device functions take ``(device, ctx)`` first so they can be submitted as device jobs. The GUI
 downloads with :func:`prepare_package` on the net pool and submits only :func:`install_package`,
@@ -26,12 +28,13 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import json
 import logging
-import os
 import posixpath
+import struct
 import threading
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from enum import Enum
 from pathlib import Path
 
@@ -46,18 +49,30 @@ from bflipper.core.cloud.catalog import (
     FirmwareNotSupported,
     Target,
 )
-from bflipper.core.flipperfs import RENAME_OVERWRITES, not_cancellable, replace_file
+from bflipper.core.emulate import AppMissing, FlipperBusy, start_app
+from bflipper.core.flipperfs import (
+    RENAME_OVERWRITES,
+    check_rename_space,
+    check_space,
+    not_cancellable,
+    rename_over,
+    replace_file,
+)
+from bflipper.core.keys.atomic import write_atomic
 from bflipper.core.worker import JobContext
+from bflipper.flipper import forks
 from bflipper.flipper.device import FlipperDevice
-from bflipper.flipper.errors import FlipperError, RpcError
+from bflipper.flipper.errors import FlipperError, FlipperTimeout, RpcError
 from bflipper.flipper.proto import flipper_pb2
 
 __all__ = [
     "APPS_DIR",
     "MANIFESTS_DIR",
     "TMP_DIR",
-    "AppBusy",
     "AppExists",
+    "AppGone",
+    "AppNotStarted",
+    "AppOutdated",
     "AppState",
     "FapPackage",
     "FlipperChanged",
@@ -66,6 +81,8 @@ __all__ = [
     "NoSdCard",
     "app_state",
     "backup_file",
+    "backup_outdated",
+    "built_for_other_api",
     "find_updates",
     "install",
     "install_package",
@@ -73,6 +90,7 @@ __all__ = [
     "load_apps",
     "load_installed",
     "open_app",
+    "open_fap",
     "prepare_package",
     "read_target",
     "scaled_progress",
@@ -90,6 +108,9 @@ _FILETYPE = "Flipper Application Installation Manifest"
 _DOWNLOAD_SHARE, _UPLOAD_END = 0.10, 0.99
 _PROGRESS_SCALE = 1000
 _APP_START_TIMEOUT = 60.0  # the first start of a .fap unpacks its assets
+#: Start of a .fap's manifest: magic, version, API minor and major (``application_manifest.h``).
+_FAP_MANIFEST = struct.Struct("<IIHH")
+_FAP_MAGIC, _FAP_MANIFEST_VERSION = 0x52474448, 1
 
 
 class NoSdCard(FlipperError):
@@ -99,18 +120,32 @@ class NoSdCard(FlipperError):
         super().__init__("No SD card in the Flipper.")
 
 
-class AppBusy(FlipperError):
-    """Another app is open on the Flipper."""
-
-    def __init__(self) -> None:
-        super().__init__("Flipper is busy. Close the open app first.")
-
-
 class AppExists(FlipperError):
     """The app's ``.fap`` is already on the Flipper without a manifest (it came with the firmware)."""
 
     def __init__(self) -> None:
         super().__init__("Your firmware already includes this app. Refresh the list to replace it.")
+
+
+class AppGone(FlipperError):
+    """The app's ``.fap`` is not on the Flipper any more."""
+
+    def __init__(self) -> None:
+        super().__init__("The app is not on the Flipper any more.")
+
+
+class AppOutdated(FlipperError):
+    """The app was built for another app API than the firmware has."""
+
+    def __init__(self) -> None:
+        super().__init__("This app was built for another firmware version. Update the app before you open it.")
+
+
+class AppNotStarted(FlipperError):
+    """The Flipper did not say in time whether the app started."""
+
+    def __init__(self) -> None:
+        super().__init__("The Flipper has not started the app yet. Look at its screen: it may be asking a question.")
 
 
 class FlipperChanged(FlipperError):
@@ -248,11 +283,15 @@ def app_state(version: AppVersion, manifest: Manifest | None, target: Target | N
             return AppState.INSTALLED
         if manifest.version_uid != version.id:
             return AppState.READY_TO_UPDATE
-        sdk = manifest.sdk_api
-        if sdk is None or sdk.major != target.api.major or target.api.minor < sdk.minor:
+        if manifest.sdk_api is None or built_for_other_api(manifest.sdk_api, target.api):
             return AppState.READY_TO_UPDATE
         return AppState.INSTALLED
     return _NOT_READY.get(version.build_state, AppState.READY_TO_INSTALL)
+
+
+def built_for_other_api(built: ApiVersion, firmware: ApiVersion) -> bool:
+    """The firmware does not take an app of API ``built`` as it is (``application_manifest.c``)."""
+    return built.major != firmware.major or built.minor > firmware.minor
 
 
 def find_updates(
@@ -485,6 +524,89 @@ def backup_file(device_id: str, path: str, root: Path | None = None) -> Path:
     return folder.joinpath(safe_id, *parts)
 
 
+def _fap_api(fap: bytes) -> ApiVersion | None:
+    """The app API a ``.fap`` was built for, ``None`` when it has no readable manifest."""
+    at = fap.find(struct.pack("<II", _FAP_MAGIC, _FAP_MANIFEST_VERSION))
+    if at < 0 or len(fap) < at + _FAP_MANIFEST.size:
+        return None
+    _magic, _version, minor, major = _FAP_MANIFEST.unpack_from(fap, at)
+    return ApiVersion(major, minor)
+
+
+def backup_outdated(backup: Path, target: Target | None) -> bool:
+    """``True`` when the backup was built for another API major than the Flipper has now.
+
+    The firmware was updated since the backup was made, and its app would no longer start.
+    """
+    if target is None or target.api is None:
+        return False
+    try:
+        api = _fap_api(backup.read_bytes())
+    except OSError:
+        return False
+    return api is not None and api.major != target.api.major
+
+
+@dataclass(frozen=True)
+class _BackupRecord:
+    """What bFlipper put in the place of the firmware's app: ``<backup>.json``.
+
+    Attributes:
+        version_uid: catalog version that was installed.
+        md5: MD5 of its ``.fap``.
+        sdk_api: the app API it was built for; ``""`` in the record of an earlier bFlipper.
+    """
+
+    version_uid: str
+    md5: str
+    sdk_api: str = ""
+
+    @staticmethod
+    def path(backup: Path) -> Path:
+        return backup.with_name(backup.name + ".json")
+
+    @classmethod
+    def load(cls, backup: Path) -> _BackupRecord | None:
+        """The record of ``backup``; ``None`` for a backup of an earlier bFlipper, which has none."""
+        try:
+            data = json.loads(cls.path(backup).read_text(encoding="utf-8"))
+            return cls(str(data["version_uid"]), str(data["md5"]), str(data.get("sdk_api") or ""))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return None
+
+    def save(self, backup: Path) -> None:
+        write_atomic(self.path(backup), json.dumps(asdict(self)).encode())
+
+    def is_about(self, installed: Manifest) -> bool:
+        """The manifest on the Flipper is still the one of that install.
+
+        The Flipper mobile app writes another one when it updates the app: another catalog version,
+        or the same version built for another API.
+        """
+        built = str(installed.sdk_api or "")
+        return self.version_uid == installed.version_uid and (not self.sdk_api or self.sdk_api == built)
+
+
+def _firmware_copy_is_back(device: FlipperDevice, installed: Manifest, backup: Path) -> bool:
+    """A firmware update wrote the firmware's own ``.fap`` over the app bFlipper installed.
+
+    Only when the record says so for sure: without one, or when the Flipper mobile app updated
+    the app since, the file counts as the catalog's.
+    """
+    record = _BackupRecord.load(backup)
+    if record is None or not record.is_about(installed):
+        return False
+    try:
+        return device.storage_md5(installed.path).lower() != record.md5
+    except RpcError:  # the file is gone: there is nothing to keep
+        return False
+
+
+def _delete_backup(backup: Path) -> None:
+    backup.unlink(missing_ok=True)
+    _BackupRecord.path(backup).unlink(missing_ok=True)
+
+
 def _sdk_api(catalog: CatalogClient, app: AppShort, target: Target) -> ApiVersion | None:
     """API of the downloaded build (``PrepareFapActionExecutor.getSdkApi``)."""
     if app.version.target == target and app.version.sdk_api is not None:
@@ -508,35 +630,57 @@ def install_package(
     ``.fap`` and its manifest always arrive together (``FapManifestAtomicMover.kt``).
 
     A ``.fap`` already at the target path without its manifest came with the firmware: it is
-    replaced only when ``backup`` is given, and copied there first.
+    replaced only when ``backup`` is given, and copied there first. For an update of an app with
+    a backup pass ``backup``, too: when a firmware update brought the firmware's own ``.fap``
+    back, the backup is made again from it.
 
     Raises:
         AppExists: such a file is in the way and no ``backup`` was given.
+        NotEnoughSpace: the app does not fit on the SD card. An installed version is unchanged.
     """
     manifest = package.manifest
-    if device.storage_stat(manifest.file_path) is None and device.storage_stat(manifest.path) is not None:
-        if backup is None:
-            raise AppExists()
-        _save_local(backup, device.storage_read(manifest.path))
-        logger.info("kept the firmware's %s as %s", manifest.path, backup)
+    if device.storage_stat(manifest.file_path) is None:
+        if device.storage_stat(manifest.path) is not None:
+            if backup is None:
+                raise AppExists()
+            _back_up(device, manifest.path, backup)
+    elif backup is not None and backup.is_file():
+        installed = Manifest.parse(device.storage_read(manifest.file_path), manifest.file_path)
+        if installed is not None and _firmware_copy_is_back(device, installed, backup):
+            _back_up(device, installed.path, backup)
     ctx.check_cancelled()
+    fap, fim = package.fap, manifest.encode()
+    check_space(device, len(fap) + len(fim))
+    check_rename_space(device, len(fap), manifest.path, pending=len(fap) + len(fim))
     _mkdirs(device, TMP_DIR)
     tmp_fap, tmp_fim = f"{TMP_DIR}/tmp.fap", f"{TMP_DIR}/tmp{MANIFEST_EXTENSION}"
-    device.storage_write(tmp_fap, package.fap, progress=ctx)
+    device.storage_write(tmp_fap, fap, progress=ctx)
     ctx.check_cancelled()
-    device.storage_write(tmp_fim, manifest.encode())
+    device.storage_write(tmp_fim, fim)
     ctx.check_cancelled()
-    moves = ((tmp_fap, manifest.path), (tmp_fim, manifest.file_path))
-    for _, destination in moves:
+    moves = ((tmp_fap, manifest.path, len(fap)), (tmp_fim, manifest.file_path, len(fim)))
+    for _, destination, _ in moves:
         _mkdirs(device, posixpath.dirname(destination))
     with not_cancellable(device):
+        for _, destination, size in moves:
+            check_rename_space(device, size, destination)  # a copy cut short would cost both versions
         if device.protobuf_version() < RENAME_OVERWRITES:
-            for _, destination in moves:
+            for _, destination, _ in moves:
                 _delete_quietly(device, destination)
-        for source, destination in moves:
-            device.storage_rename(source, destination, overwrite=True)
+        for source, destination, size in moves:
+            rename_over(device, source, destination, size)
+    if backup is not None and backup.is_file():
+        _BackupRecord(manifest.version_uid, hashlib.md5(fap).hexdigest(), str(manifest.sdk_api or "")).save(backup)
     logger.info("installed %s (%s) to %s", manifest.full_name, manifest.version_uid, manifest.path)
     return manifest
+
+
+def _back_up(device: FlipperDevice, path: str, backup: Path) -> None:
+    """Keep the firmware's ``.fap`` at ``path`` as ``backup``."""
+    data = device.storage_read(path)
+    _BackupRecord.path(backup).unlink(missing_ok=True)  # it is about the backup that is replaced
+    write_atomic(backup, data)
+    logger.info("kept the firmware's %s as %s", path, backup)
 
 
 def install(
@@ -567,22 +711,36 @@ def install(
 
 
 def uninstall(device: FlipperDevice, ctx: JobContext, manifest: Manifest, *, backup: Path | None = None) -> bool:
-    """Delete an installed app; returns ``True`` when the firmware's own ``.fap`` was put back.
+    """Delete an installed app; returns ``True`` when the firmware's own ``.fap`` is there afterwards.
 
     Without a ``backup`` file: delete the manifest, then the ``.fap``, and only log errors
     (``FapManifestDeleter.kt``). With one (made by :func:`install_package`): write it over the
     ``.fap``, delete the manifest, then the backup. A failure raises and keeps the backup, so
     trying again is safe.
+
+    After a firmware update the backup may be older than the firmware. When the firmware's own
+    ``.fap`` is back already, only the manifest goes. A backup for another API major
+    (:func:`backup_outdated`) is dropped and the app deleted: the next firmware update brings
+    the firmware's copy back.
     """
     if backup is not None and backup.is_file():
-        replace_file(device, manifest.path, backup.read_bytes(), progress=ctx)
+        restored = _firmware_copy_is_back(device, manifest, backup)
+        if not restored and backup_outdated(backup, read_target(device)):
+            logger.info("dropped the backup of %s: it is for an earlier firmware", manifest.path)
+            for path in (manifest.file_path, manifest.path):
+                _delete_quietly(device, path)
+            _delete_backup(backup)
+            ctx(1, 1)
+            return False
+        if not restored:
+            replace_file(device, manifest.path, backup.read_bytes(), progress=ctx)
         try:
             device.storage_delete(manifest.file_path)
         except RpcError as exc:
             if exc.status != flipper_pb2.ERROR_STORAGE_NOT_EXIST:
                 raise
-        backup.unlink()
-        logger.info("put the firmware's %s back", manifest.path)
+        _delete_backup(backup)
+        logger.info("the firmware's %s is back", manifest.path)
         ctx(1, 1)
         return True
     for path in (manifest.file_path, manifest.path):
@@ -591,17 +749,97 @@ def uninstall(device: FlipperDevice, ctx: JobContext, manifest: Manifest, *, bac
     return False
 
 
-def open_app(device: FlipperDevice, ctx: JobContext, manifest: Manifest) -> None:
+def _file_runs_on(device: FlipperDevice, manifest: Manifest, api: ApiVersion, backup: Path | None) -> bool:
+    """The ``.fap`` on the Flipper was built for its ``api``, whatever ``manifest`` says.
+
+    A firmware update writes the firmware's own apps, also over one from the catalog, and leaves
+    that one's manifest.
+    """
+    record = _BackupRecord.load(backup) if backup is not None else None
+    try:
+        about = record is not None and record.is_about(manifest)
+        if about and record is not None and device.storage_md5(manifest.path).lower() == record.md5:
+            return False  # still the file of the manifest: no need to read all of it
+        built = _fap_api(device.storage_read(manifest.path))
+    except RpcError as exc:
+        logger.info("cannot read %s: %s", manifest.path, exc)
+        return False
+    return built is not None and not built_for_other_api(built, api)
+
+
+def open_app(device: FlipperDevice, ctx: JobContext, manifest: Manifest, *, backup: Path | None = None) -> None:
     """Start the installed app on the Flipper (``OpenFapHelper.kt``, protobuf 0.18+).
 
+    An app for another API is not started. Official firmware refuses it; Momentum, Unleashed and
+    RogueMaster ask on the Flipper's screen and answer only then, and "Cancel" there crashes
+    Momentum (``loader.c``, ``rpc_app.c``). ``backup`` is that of :func:`install_package`; it
+    saves reading the app to find out.
+
     Raises:
-        AppBusy: another app is open.
+        FlipperBusy: another app is open.
+        AppGone: there is no such file any more.
+        AppOutdated: the app was built for another API.
+        AppNotStarted: no answer in time.
     """
+    api = read_target(device).api
+    outdated = api is not None and manifest.sdk_api is not None and built_for_other_api(manifest.sdk_api, api)
+    if outdated and api is not None and not _file_runs_on(device, manifest, api, backup):
+        raise AppOutdated()
+    _start_fap(device, manifest.path)
+
+
+def _start_fap(device: FlipperDevice, path: str, args: str = "") -> None:
+    """``app_start`` for a ``.fap``, with the errors :func:`open_app` and :func:`open_fap` have in common."""
     try:
-        device.app_start(manifest.path, timeout=_APP_START_TIMEOUT)
+        start_app(device, path, args, timeout=_APP_START_TIMEOUT)
+    except AppMissing as exc:
+        raise AppGone() from exc
+    except FlipperTimeout as exc:
+        raise AppNotStarted() from exc
     except RpcError as exc:
         if exc.status == flipper_pb2.ERROR_APP_SYSTEM_LOCKED:
-            raise AppBusy() from exc
+            raise FlipperBusy() from exc
+        raise
+
+
+def open_fap(
+    device: FlipperDevice,
+    ctx: JobContext,
+    path: str,
+    args: str = "",
+    *,
+    before_start: Callable[[], None] | None = None,
+) -> None:
+    """Start any ``.fap`` on the card, also one no manifest tells about. ``args`` go to the app.
+
+    ``before_start`` is called when the file was read and the start is sent next; it may raise to
+    call it off. Without it a cancel does that.
+
+    The forks ask on the Flipper's screen about an app for another API (:func:`open_app`), so
+    there the file is read first to find out; ``ctx`` gets the progress of that. Official firmware
+    refuses such an app by itself, and the file is read only to say why.
+
+    Raises:
+        AppOutdated: the app was built for another API.
+        AppNotStarted: no answer in time.
+        AppGone: there is no such file any more.
+        FlipperBusy: another app is open.
+        RpcError: the Flipper refused the start.
+    """
+    api = read_target(device).api
+    ask_first = api is not None and forks.asks_about_other_api(device.firmware_fork())
+    built = _fap_api(device.storage_read(path, progress=ctx)) if ask_first else None
+    if api is not None and built is not None and built.major != api.major:
+        raise AppOutdated()  # the loader compares the major number only
+    (before_start or ctx.check_cancelled)()
+    try:
+        _start_fap(device, path, args)
+    except RpcError as exc:
+        if exc.status == flipper_pb2.ERROR_APP_CANT_START and api is not None:
+            if not ask_first:
+                built = _fap_api(device.storage_read(path, progress=ctx))
+            if built is not None and built_for_other_api(built, api):
+                raise AppOutdated() from exc
         raise
 
 
@@ -625,18 +863,8 @@ def _mkdirs(device: FlipperDevice, folder: str) -> None:
         device.storage_mkdir("/" + "/".join(parts[:depth]))
 
 
-def _save_local(path: Path, data: bytes) -> None:
-    """Write ``data`` to ``path`` through a temporary file, so ``path`` is never half written."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_bytes(data)
-    os.replace(tmp, path)
-
-
 def _delete_quietly(device: FlipperDevice, path: str) -> None:
     try:
         device.storage_delete(path)
     except RpcError as exc:
         logger.warning("could not delete %s: %s", path, exc)
-
-

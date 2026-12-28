@@ -9,6 +9,8 @@ on:
     paths-ignore: ['**.md', 'docs/**']
   pull_request:
     paths-ignore: ['**.md', 'docs/**']
+  # "Run workflow" tests any other branch on every system before it goes to dev.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -23,7 +25,8 @@ jobs:
   # repository (a private fork, for example) GitHub's runners count against a monthly
   # allowance, of which a minute on Windows takes almost twice and a minute on macOS about
   # ten times as much as a minute on Linux; there the tests run on Linux with every supported
-  # Python, on Windows with the Python of the release builds only, and not on macOS. GitHub
+  # Python, on Windows with the Python of the release builds only, and not on macOS. Linux on
+  # ARM64, which costs no more than on x86_64, runs with that Python in both cases. GitHub
   # reports with every run whether the repository is private.
   plan:
     runs-on: ubuntu-latest
@@ -65,6 +68,8 @@ jobs:
           for python in "${supported[@]}"; do
             row ubuntu-latest "$python" false
           done
+          # The image the ARM64 AppImage is built on; there is no "latest" for ARM64.
+          row ubuntu-24.04-arm "$build" false
           if [ "$PRIVATE" = "true" ]; then
             row windows-latest "$build" false
           else

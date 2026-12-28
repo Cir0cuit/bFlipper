@@ -13,7 +13,17 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import QModelIndex, QPersistentModelIndex, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import (
+    QItemSelectionModel,
+    QModelIndex,
+    QPersistentModelIndex,
+    QRect,
+    QSignalBlocker,
+    QSize,
+    Qt,
+    QTimer,
+    Signal,
+)
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -25,12 +35,14 @@ from PySide6.QtGui import (
     QIcon,
     QKeyEvent,
     QKeySequence,
+    QMouseEvent,
     QPainter,
     QPaintEvent,
     QPixmap,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QFrame,
     QHBoxLayout,
     QLineEdit,
     QListWidget,
@@ -47,17 +59,20 @@ from PySide6.QtWidgets import (
 )
 
 from bflipper.core.archive import ArchiveError, ArchiveKey, ArchiveStore
-from bflipper.core.keys import KeyType
+from bflipper.core.keys import FlipperFilePath, KeyType
+from bflipper.core.keys.store import ChangeResult
 from bflipper.core.qt_bridge import error_text
 from bflipper.core.settings import SettingsStore
+from bflipper.ui import shortcuts
 from bflipper.ui.icons import icon
 from bflipper.ui.pages import archive_common
-from bflipper.ui.pages.archive_sync import SyncRunner
+from bflipper.ui.pages.archive_sync import SyncRunner, wait_sync_text
 from bflipper.ui.pages.tools_common import MessageLabel
 from bflipper.ui.theme import ThemeManager
 from bflipper.ui.widgets.layout import label
+from bflipper.ui.widgets.search_keys import SearchKeys
 
-__all__ = ["ArchiveHome", "CategoryTabs", "KeyEntry", "KeyList", "key_files"]
+__all__ = ["ArchiveHome", "CategoryTabs", "KeyEntry", "KeyList", "SelectionBar", "key_choices", "key_files"]
 
 ROW_HEIGHT = 58
 _BADGE_HEIGHT = 32
@@ -73,8 +88,8 @@ _KEY_SUFFIXES = {".sub", ".rfid", ".nfc", ".ir", ".ibtn"}
 
 
 def key_files(paths: list[Path]) -> list[Path]:
-    """The Flipper key files among ``paths`` (by extension)."""
-    return [p for p in paths if p.suffix.lower() in _KEY_SUFFIXES and p.is_file()]
+    """What can be imported among ``paths``: key files (by extension) and folders, which may hold some."""
+    return [p for p in paths if (p.suffix.lower() in _KEY_SUFFIXES and p.is_file()) or p.is_dir()]
 
 
 @dataclass(frozen=True)
@@ -83,6 +98,103 @@ class KeyEntry:
 
     key: ArchiveKey
     protocol: str = ""
+
+
+@dataclass(frozen=True)
+class KeyChoice:
+    """Something to do with the selected keys, as the context menu and the selection bar offer it.
+
+    Attributes:
+        name: the action (:attr:`KeyList.action_requested`).
+        menu_text: text in the context menu.
+        button_text: text in the selection bar, which says how many keys it is about.
+        shortcut: name of the key that does the same in the list (:mod:`bflipper.ui.shortcuts`).
+        changes: it changes the archive, so it has to wait for a sync.
+    """
+
+    name: str
+    menu_text: str
+    button_text: str
+    shortcut: str = ""
+    changes: bool = True
+
+
+def key_choices(keys: list[ArchiveKey]) -> list[KeyChoice]:
+    """What can be done with ``keys``: all live, or all deleted."""
+    delete_key = "archive.delete"
+    many = len(keys) != 1
+    some = f" {len(keys)} keys" if many else ""
+    if keys and keys[0].deleted:
+        choices = [KeyChoice("restore", f"Restore{some}", "Restore")]
+        if many:
+            choices.append(KeyChoice("export", f"Export{some}…", "Export…", changes=False))
+        return [*choices, KeyChoice("delete_forever", f"Delete{some} forever", "Delete forever", delete_key)]
+    if all(key.favorite for key in keys):
+        favorite = KeyChoice("remove_favorite", "Remove from favorites", "Remove from favorites")
+    else:
+        favorite = KeyChoice("add_favorite", "Add to favorites", "Add to favorites")
+    if many:
+        middle = [KeyChoice("export", f"Export{some}…", "Export…", changes=False)]
+    else:
+        middle = [
+            KeyChoice("rename", "Rename…", "Rename…", "archive.rename"),
+            KeyChoice("share", "Share…", "Share…", changes=False),
+        ]
+    return [favorite, *middle, KeyChoice("delete", f"Delete{some}", "Delete", delete_key)]
+
+
+class SelectionBar(QFrame):
+    """What to do with several selected keys. Under the list, so no row moves when it appears.
+
+    Signals:
+        chosen(str): an action was picked (:attr:`KeyList.action_requested`).
+        cleared(): the user wants no selection.
+    """
+
+    chosen = Signal(str)
+    cleared = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setProperty("card", True)
+        self.text = label("", "subtitle")
+        self.buttons: dict[str, QPushButton] = {}
+        self.clear_button = QPushButton("Clear selection")
+        self.clear_button.setToolTip(shortcuts.with_keys("Select no key", "archive.clear_selection"))
+        self.clear_button.clicked.connect(self.cleared)
+        self._row = QHBoxLayout()
+        row = QHBoxLayout(self)
+        row.setContentsMargins(16, 8, 10, 8)
+        row.addWidget(self.text)
+        row.addStretch(1)
+        row.addLayout(self._row)
+        row.addWidget(self.clear_button)
+        self.setVisible(False)
+
+    def show_keys(self, keys: list[ArchiveKey], busy_text: str) -> None:
+        """Offer the actions for ``keys``; hidden for fewer than two. ``busy_text``: why nothing can change now."""
+        if len(keys) > 1:
+            self.text.setText(f"{len(keys)} keys selected")
+            choices = key_choices(keys)
+            if [choice.name for choice in choices] != list(self.buttons):
+                self._build(choices)
+            for choice in choices:
+                blocked = busy_text if choice.changes else ""
+                self.buttons[choice.name].setEnabled(not blocked)
+                self.buttons[choice.name].setToolTip(blocked)
+        self.setVisible(len(keys) > 1)
+
+    def _build(self, choices: list[KeyChoice]) -> None:
+        for button in self.buttons.values():
+            self._row.removeWidget(button)
+            button.hide()
+            button.deleteLater()
+        self.buttons = {}
+        for choice in choices:
+            button = QPushButton(choice.button_text)
+            button.clicked.connect(lambda _c=False, name=choice.name: self.chosen.emit(name))
+            self._row.addWidget(button)
+            self.buttons[choice.name] = button
 
 
 class _KeyDelegate(QStyledItemDelegate):
@@ -119,6 +231,9 @@ class _KeyDelegate(QStyledItemDelegate):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         if state & QStyle.StateFlag.State_Selected:
             painter.fillRect(rect, QColor(colors.accent_soft))
+        elif state & QStyle.StateFlag.State_HasFocus:  # Ctrl and the arrow keys move without selecting
+            painter.setPen(QColor(colors.text_muted))
+            painter.drawRect(rect.adjusted(0, 0, -1, -1))
         elif state & QStyle.StateFlag.State_MouseOver:
             painter.fillRect(rect, QColor(colors.surface_alt))
         key = entry.key
@@ -175,14 +290,20 @@ class _KeyDelegate(QStyledItemDelegate):
 class KeyList(QListWidget):
     """A list of keys; click (or Enter) opens one, right-click offers the key actions.
 
+    Ctrl+click, Shift+click, dragging and Ctrl+A select several keys; the actions then apply to all
+    of them.
+
     Signals:
         key_opened(object): the :class:`ArchiveKey` to open.
-        action_requested(str, object): ``(action, ArchiveKey)``; action is ``"favorite"``,
-            ``"rename"``, ``"share"``, ``"delete"``, ``"restore"`` or ``"delete_forever"``.
+        action_requested(str, object): ``(action, list[ArchiveKey])``; action is ``"add_favorite"``,
+            ``"remove_favorite"``, ``"export"``, ``"delete"``, ``"restore"``, ``"delete_forever"``,
+            or for one key ``"rename"`` or ``"share"``.
+        selection_changed(): other keys are selected.
     """
 
     key_opened = Signal(object)
     action_requested = Signal(str, object)
+    selection_changed = Signal()
 
     def __init__(
         self,
@@ -202,7 +323,10 @@ class KeyList(QListWidget):
         self.setUniformItemSizes(True)
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.itemClicked.connect(self._open)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self._selecting = False  # the mouse was pressed with Ctrl or Shift held
+        self.itemClicked.connect(self._clicked)
+        self.itemSelectionChanged.connect(self.selection_changed)
         theme.changed.connect(lambda _c: self._delegate.clear_cache())
         self.angle = 0.0
         self._spin = QTimer(self)
@@ -248,85 +372,114 @@ class KeyList(QListWidget):
     # ------------------------------------------------------------------ entries
 
     def set_entries(self, entries: list[KeyEntry]) -> None:
-        """Show ``entries`` in order (the selected key stays selected)."""
+        """Show ``entries`` in order. Selected keys stay selected, and the list stays where it was scrolled to."""
+        if entries == self.entries():
+            return
         current = self.current_key()
-        self.clear()
-        self._phase = self._runner.phase if self._runner is not None else ""  # the tooltips below are for it
-        for entry in entries:
-            item = QListWidgetItem(entry.key.path.stem)
-            item.setData(Qt.ItemDataRole.UserRole, entry)
-            item.setToolTip(self._tooltip(entry.key))
-            self.addItem(item)
-            if current is not None and entry.key.path == current.path:
-                self.setCurrentItem(item)
+        selected = {key.path for key in self.selected_keys()}
+        scrolled = self.verticalScrollBar().value()
+        with QSignalBlocker(self):
+            self.clear()
+            self._phase = self._runner.phase if self._runner is not None else ""  # the tooltips below are for it
+            for entry in entries:
+                item = QListWidgetItem(entry.key.path.stem)
+                item.setData(Qt.ItemDataRole.UserRole, entry)
+                item.setToolTip(self._tooltip(entry.key))
+                self.addItem(item)
+                if entry.key.path in selected:
+                    item.setSelected(True)
+                if current is not None and entry.key.path == current.path:
+                    self.setCurrentItem(item, QItemSelectionModel.SelectionFlag.NoUpdate)
+        self.doItemsLayout()
+        self.verticalScrollBar().setValue(scrolled)
+        self.selection_changed.emit()
 
     def entries(self) -> list[KeyEntry]:
         """The entries shown, in order."""
         return [self.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.count())]
 
     def current_key(self) -> ArchiveKey | None:
-        """The selected key, if any."""
+        """The key the keyboard is at (the selected one, when one key is selected)."""
         item = self.currentItem()
         entry = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
         return entry.key if isinstance(entry, KeyEntry) else None
 
-    def _open(self, item: QListWidgetItem) -> None:
+    def selected_keys(self) -> list[ArchiveKey]:
+        """Every selected key, in the order of the list."""
+        rows = sorted(index.row() for index in self.selectedIndexes())
+        return [self.item(row).data(Qt.ItemDataRole.UserRole).key for row in rows]
+
+    def open_current(self) -> None:
+        """Open the current key."""
+        key = self.current_key()
+        if key is not None:
+            self.key_opened.emit(key)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802 - Qt override
+        """Remember whether this click selects or opens."""
+        selecting = Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier
+        self._selecting = bool(event.modifiers() & selecting)
+        super().mousePressEvent(event)
+
+    def _clicked(self, item: QListWidgetItem) -> None:
+        if self._selecting:
+            return
         entry = item.data(Qt.ItemDataRole.UserRole)
         if isinstance(entry, KeyEntry):
             self.key_opened.emit(entry.key)
 
     # ------------------------------------------------------------------ keyboard and menu
 
+    @property
+    def busy(self) -> bool:
+        """The archive must not be changed (a sync runs, waits or still ends)."""
+        return self._runner is not None and self._runner.running
+
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802 - Qt override
-        """Enter opens the current key, Delete deletes it, F2 renames it."""
-        key = self.current_key()
-        if key is not None:
-            if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-                self.key_opened.emit(key)
-                return
-            if event.matches(QKeySequence.StandardKey.Delete):
-                self.action_requested.emit("delete_forever" if key.deleted else "delete", key)
-                return
-            if event.key() == Qt.Key.Key_F2 and not key.deleted:
-                self.action_requested.emit("rename", key)
-                return
+        """Enter opens the current key, Delete deletes the selected ones, F2 renames one, Esc ends a selection."""
+        keys = self.selected_keys()
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.open_current()
+            return
+        if event.matches(QKeySequence.StandardKey.Delete) and keys:
+            self.action_requested.emit("delete_forever" if keys[0].deleted else "delete", keys)
+            return
+        if event.key() == Qt.Key.Key_F2 and len(keys) == 1 and not keys[0].deleted:
+            self.action_requested.emit("rename", keys)
+            return
+        if event.key() == Qt.Key.Key_Escape and len(keys) > 1:
+            self.clearSelection()
+            return
         super().keyPressEvent(event)
 
     def contextMenuEvent(self, event: QContextMenuEvent) -> None:  # noqa: N802 - Qt override
-        """Open, Favorite, Rename, Share, Delete (or Restore, Delete forever) for the clicked key."""
-        item = self.itemAt(event.pos())
+        """The actions for the clicked key, or for all selected ones when it is one of them."""
+        item, position = self.itemAt(event.pos()), event.globalPos()
+        if event.reason() == QContextMenuEvent.Reason.Keyboard and self.currentItem() is not None:
+            item = self.currentItem()
+            position = self.viewport().mapToGlobal(self.visualItemRect(item).center())
         if item is None:
             return
-        self.setCurrentItem(item)
-        menu = self.key_menu(item.data(Qt.ItemDataRole.UserRole).key)
-        menu.exec(event.globalPos())
+        if not item.isSelected():
+            self.setCurrentItem(item)
+        menu = self.key_menu(*self.selected_keys())
+        menu.exec(position)
         menu.deleteLater()
 
-    def key_menu(self, key: ArchiveKey) -> QMenu:
-        """The context menu of ``key`` (its actions emit :attr:`action_requested`)."""
+    def key_menu(self, *keys: ArchiveKey) -> QMenu:
+        """The context menu of ``keys`` (its actions emit :attr:`action_requested`)."""
         menu = QMenu(self)
-        menu.addAction("Open", lambda: self.key_opened.emit(key))
-        menu.addSeparator()
-        busy = self._runner is not None and self._runner.running  # also while a sync still waits or ends
-        entries: list[tuple[str, str, QKeySequence | None]]
-        if key.deleted:
-            entries = [
-                ("Restore", "restore", None),
-                ("Delete forever", "delete_forever", QKeySequence(QKeySequence.StandardKey.Delete)),
-            ]
-        else:
-            entries = [
-                ("Remove from favorites" if key.favorite else "Add to favorites", "favorite", None),
-                ("Rename…", "rename", QKeySequence(Qt.Key.Key_F2)),
-                ("Share…", "share", None),
-                ("Delete", "delete", QKeySequence(QKeySequence.StandardKey.Delete)),
-            ]
-        for text, name, shortcut in entries:
-            action = QAction(text, menu)
-            if shortcut is not None:
-                action.setShortcut(shortcut)
-            action.setEnabled(name == "share" or not busy)
-            action.triggered.connect(lambda _c=False, name=name: self.action_requested.emit(name, key))
+        if len(keys) == 1:
+            menu.addAction("Open", lambda: self.key_opened.emit(keys[0]))
+            menu.addSeparator()
+        for choice in key_choices(list(keys)):
+            action = QAction(choice.menu_text, menu)
+            if choice.shortcut:
+                action.setShortcut(shortcuts.first(choice.shortcut))
+            action.setEnabled(not choice.changes or not self.busy)
+            action.triggered.connect(
+                lambda _c=False, name=choice.name: self.action_requested.emit(name, list(keys))
+            )
             menu.addAction(action)
         return menu
 
@@ -478,15 +631,15 @@ class CategoryTabs(QWidget):
 class ArchiveHome(QWidget):
     """Search, Open link, Import, the sync panel and the key categories.
 
-    Key files dropped on it are imported. Ctrl+F jumps to the search field.
+    Key files and folders dropped on it are imported. Ctrl+F jumps to the search field.
 
     Signals:
         key_opened(object): open this :class:`ArchiveKey`.
-        key_action_requested(str, object): a key action from a list's menu or keyboard
-            (see :attr:`KeyList.action_requested`).
+        key_action_requested(str, object): an action for keys of a list, from its menu, the keyboard
+            or the selection bar (see :attr:`KeyList.action_requested`).
         open_link_requested(): the user wants to open a link.
-        import_requested(): the user wants to import a key file.
-        files_dropped(list): key files (``Path``) were dropped on the Archive.
+        import_requested(): the user wants to import key files.
+        files_dropped(list): key files or folders (``Path``) were dropped on the Archive.
     """
 
     key_opened = Signal(object)
@@ -511,18 +664,21 @@ class ArchiveHome(QWidget):
         self._settings = settings
         self._store = store
         self._runner = runner
+        self._live: list[KeyEntry] = []  # every live key, as read by the last refresh
+        self._protocols: dict[tuple[FlipperFilePath, bool], tuple[object, str]] = {}
         self.setAcceptDrops(True)
 
         self.search = QLineEdit()
-        self.search.setPlaceholderText("Search by name and note (Ctrl+F)")
+        self.search.setPlaceholderText(shortcuts.with_keys("Search by name and note", "archive.search"))
         self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(self._search_changed)
         self.link_button = QPushButton("Open link…")
-        self.link_button.setToolTip("Open a flpr.app key link or a key file (Ctrl+L)")
+        self.link_button.setToolTip(shortcuts.with_keys("Open a flpr.app key link or a key file", "archive.open_link"))
         self.link_button.clicked.connect(self.open_link_requested)
-        self.import_button = QPushButton("Import file…")
+        self.import_button = QPushButton("Import files…")
         self.import_button.setToolTip(
-            "Import a key file from this computer (Ctrl+O). You can also drop key files here."
+            shortcuts.with_keys("Import key files from this computer", "archive.import")
+            + ". You can also drop key files and folders here."
         )
         self.import_button.clicked.connect(self.import_requested)
         self.more_menu = QMenu(self)
@@ -538,9 +694,9 @@ class ArchiveHome(QWidget):
         top.addWidget(self.link_button)
         top.addWidget(self.import_button)
         top.addWidget(self.more_button)
-        self._shortcut("Ctrl+F", self._focus_search)
-        self._shortcut("Ctrl+L", self.open_link_requested.emit)
-        self._shortcut("Ctrl+O", self.import_requested.emit)
+        self._shortcut("archive.search", self._focus_search)
+        self._shortcut("archive.open_link", self.open_link_requested.emit)
+        self._shortcut("archive.import", self.import_requested.emit)
 
         self.lists: dict[str, KeyList] = {
             "favorites": KeyList(theme, "No favorite keys yet. Open a key and mark it with the star.", runner),
@@ -579,9 +735,14 @@ class ArchiveHome(QWidget):
         for widget in (*self.lists.values(), self.results):
             widget.key_opened.connect(self.key_opened)
             widget.action_requested.connect(self.key_action_requested)
+            widget.selection_changed.connect(self._update_selection)
+        self.selection_bar = SelectionBar()
+        self.selection_bar.chosen.connect(self._selection_action)
+        self.selection_bar.cleared.connect(self._clear_selection)
         self.views = QStackedWidget()
         self.views.addWidget(self.tabs)
         self.views.addWidget(self.results)
+        SearchKeys(self.search, self.all_lists(), lambda: self.visible_list().open_current(), self.visible_list)
         self.message = MessageLabel(theme)
 
         layout = QVBoxLayout(self)
@@ -590,6 +751,9 @@ class ArchiveHome(QWidget):
         layout.addWidget(sync_panel)
         layout.addWidget(self.message)
         layout.addWidget(self.views, 1)
+        layout.addWidget(self.selection_bar)
+        self.tabs.currentChanged.connect(self._update_selection)
+        self.views.currentChanged.connect(self._update_selection)
         runner.started.connect(self._sync_changed)
         runner.began.connect(self._sync_changed)
         runner.finished.connect(self._sync_finished)
@@ -604,15 +768,15 @@ class ArchiveHome(QWidget):
     def _no_keys_text(self) -> str:
         """Empty "All" list: what to do next depends on whether a Flipper is connected or syncing."""
         how = "Sync with your Flipper" if self._runner.connected else "Connect your Flipper and sync"
-        return self._sync_text() or f"You have no keys yet. {how}, import a key file, or drop key files here."
+        return self._sync_text() or f"You have no keys yet. {how}, import key files, or drop them here."
 
     def connection_changed(self) -> None:
         """The connection status changed: the sync may have lost its Flipper, empty lists may say something else."""
         self._sync_changed()
 
-    def _shortcut(self, keys: str, slot: object) -> None:
+    def _shortcut(self, name: str, slot: object) -> None:
         action = QAction(self)
-        action.setShortcut(QKeySequence(keys))
+        action.setShortcut(shortcuts.first(name))
         action.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         action.triggered.connect(slot)
         self.addAction(action)
@@ -639,46 +803,73 @@ class ArchiveHome(QWidget):
                 tab_icon = archive_common.type_icon(KeyType[tab], color, 20)
             self.tabs.set_icon(index, tab_icon)
 
+    def visible_list(self) -> KeyList:
+        """The list on screen: the search results, or the keys of the picked category."""
+        searching = self.views.currentWidget() is self.results
+        return self.results if searching else self.lists[self.TABS[self.tabs.currentIndex()]]
+
+    def _update_selection(self) -> None:
+        busy = f"{wait_sync_text(self._runner)}." if self._runner.running else ""
+        self.selection_bar.show_keys(self.visible_list().selected_keys(), busy)
+
+    def _selection_action(self, name: str) -> None:
+        self.key_action_requested.emit(name, self.visible_list().selected_keys())
+
+    def _clear_selection(self) -> None:
+        self.visible_list().clearSelection()
+        self.visible_list().setFocus(Qt.FocusReason.OtherFocusReason)
+
     def all_lists(self) -> list[KeyList]:
         """Every key list (categories and search results)."""
         return [*self.lists.values(), self.results]
 
     def refresh(self) -> None:
         """Read the archive again and refill every list."""
-        live = self._store.list_keys()
-        protocols = {key.path: self._protocol(key) for key in live}
+        known, self._protocols = self._protocols, {}
 
         def entries(keys: list[ArchiveKey]) -> list[KeyEntry]:
-            return [KeyEntry(k, protocols.get(k.path) or self._protocol(k)) for k in keys]
+            return [KeyEntry(key, self._protocol(key, known)) for key in keys]
 
-        self.lists["all"].set_entries(entries(live))
+        self._live = entries(self._store.list_keys())
+        self.lists["all"].set_entries(self._live)
         self.lists["favorites"].set_entries(entries(self._store.favorites()))
         for key_type in KeyType:
-            self.lists[key_type.name].set_entries(entries([k for k in live if k.key_type is key_type]))
-        deleted = self._store.list_keys(deleted=True)
-        self.lists["deleted"].set_entries([KeyEntry(k, self._protocol(k)) for k in deleted])
+            self.lists[key_type.name].set_entries([e for e in self._live if e.key.key_type is key_type])
+        self.lists["deleted"].set_entries(entries(self._store.list_keys(deleted=True)))
         for index, tab in enumerate(self.TABS):
             count = self.lists[tab].count()
             self.tabs.set_category(index, self._title(tab), None if tab == "favorites" else count)
         self._search_changed(self.search.text())
         self._sync_changed()
 
-    def _protocol(self, key: ArchiveKey) -> str:
+    def _protocol(self, key: ArchiveKey, known: dict[tuple[FlipperFilePath, bool], tuple[object, str]]) -> str:
+        """The label of ``key``; its file is parsed only when it changed since the refresh that filled ``known``.
+
+        A recorded signal can be megabytes long, and the lists are filled again after every change.
+        """
+        ident = (key.path, key.deleted)
         try:
-            return self._store.parse(key).protocol or ""
+            fingerprint = self._store.fingerprint(key)
+            entry = self._protocols.get(ident) or known.get(ident)
+            if entry is None or entry[0] != fingerprint:
+                entry = (fingerprint, self._store.parse(key).protocol or "")
         except (ArchiveError, OSError):
             return ""
+        self._protocols[ident] = entry
+        return entry[1]
 
     def _search_changed(self, text: str) -> None:
+        """Filter the keys read by the last refresh: fast enough for every letter, also with thousands of keys."""
         text = text.strip()
         self.views.setCurrentWidget(self.results if text else self.tabs)
         if text:
-            self.results.set_entries([KeyEntry(k, self._protocol(k)) for k in self._store.search(text)])
+            self.results.set_entries([entry for entry in self._live if entry.key.matches(text)])
 
     def _sync_changed(self) -> None:
         self._update_buttons()
         for widget in self.all_lists():
             widget.sync_changed()
+        self._update_selection()
 
     def _update_buttons(self) -> None:
         has_deleted = self.lists["deleted"].count() > 0
@@ -690,11 +881,9 @@ class ArchiveHome(QWidget):
             self, "Restore keys?", "All deleted keys will be restored and synced with the Flipper.", "Restore all"
         ):
             return
-        try:
-            self._store.restore_all()
-        except ArchiveError as exc:
-            self.message.show_error(error_text(exc))
+        result = self._store.restore_all()
         self.refresh()
+        self.show_failed(result)
         self._runner.request()
 
     def _delete_all(self) -> None:
@@ -702,11 +891,18 @@ class ArchiveHome(QWidget):
             self, "Delete keys?", "All these keys will be deleted. This can't be undone.", "Delete all"
         ):
             return
-        try:
-            self._store.delete_all()
-        except ArchiveError as exc:
-            self.message.show_error(error_text(exc))
+        result = self._store.delete_all()
         self.refresh()
+        self.show_failed(result)
+
+    def show_failed(self, result: ChangeResult) -> None:
+        """Say which keys could not be changed, and why the first one could not."""
+        if not result.failed:
+            return
+        reason = error_text(result.failed[0][1])
+        more = len(result.failed) - 1
+        others = "One more key failed too." if more == 1 else f"{more} more keys failed too." if more else ""
+        self.message.show_error(f"{reason} {others}".strip())
 
     # ------------------------------------------------------------------ drag and drop
 
@@ -718,7 +914,7 @@ class ArchiveHome(QWidget):
         return key_files([Path(url.toLocalFile()) for url in mime.urls() if url.isLocalFile()])
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802 - Qt override
-        """Accept key files."""
+        """Accept key files and folders."""
         if self._dropped(event):
             event.acceptProposedAction()
 

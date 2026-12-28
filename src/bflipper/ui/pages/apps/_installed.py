@@ -14,6 +14,7 @@ from PySide6.QtCore import Signal
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QPushButton, QScrollArea, QVBoxLayout, QWidget
 
+from bflipper.ui import shortcuts
 from bflipper.ui.pages._base import AppContext
 from bflipper.ui.pages.apps._catalog import app_meta, open_screenshots
 from bflipper.ui.pages.apps._dialogs import connect_actions, refresh_actions
@@ -48,7 +49,9 @@ class InstalledView(QWidget):
         toolbar = QHBoxLayout()
         self.summary = label("", "muted")
         self.refresh_button = QPushButton("Refresh")
-        self.refresh_button.setToolTip("Read the installed apps again and check for updates (F5)")
+        self.refresh_button.setToolTip(
+            shortcuts.with_keys("Read the installed apps again and check for updates", "apps.refresh")
+        )
         self.cancel_all = QPushButton("Cancel all")
         self.update_all = QPushButton("Update all")
         set_tone(self.update_all, "update")

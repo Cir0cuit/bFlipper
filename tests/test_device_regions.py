@@ -46,7 +46,7 @@ JP_312 = Band(312000000, 315250000, 10, 10)
 
 @pytest.fixture
 def device(fake: Any) -> Iterator[FlipperDevice]:
-    dev = FlipperDevice.open("fake", serial_factory=lambda _port: fake, stream_screen=False)
+    dev = FlipperDevice.open("fake", serial_factory=fake.open_port, stream_screen=False)
     try:
         yield dev
     finally:

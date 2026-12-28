@@ -310,12 +310,14 @@ def test_plan_respects_max_length() -> None:
     ("fork", "name"),
     [
         ("Momentum", "momentum"),
+        ("RM", "roguemaster"),  # what RogueMaster reports
         ("RogueMaster", "roguemaster"),
         ("Unleashed", "unleashed"),
         ("Official", "stock"),
         ("", "stock"),
         (None, "stock"),
         ("SomethingElse", "stock"),
+        ("Firmware", "stock"),  # "rm" inside a name means nothing
     ],
 )
 def test_layout_for_fork(fork: str | None, name: str) -> None:

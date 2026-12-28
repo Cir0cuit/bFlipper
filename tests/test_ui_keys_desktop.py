@@ -159,15 +159,17 @@ def test_shortcuts_back_and_search(ui: Ui) -> None:
     assert home.search.hasFocus() or home.search.selectedText() == ""
 
 
-def test_dropped_files_are_imported_one_after_another(ui: Ui, tmp_path: Path) -> None:
+def test_a_single_dropped_file_gets_the_preview(ui: Ui, tmp_path: Path) -> None:
     first, second, other = tmp_path / "Gate.sub", tmp_path / "Gate2.sub", tmp_path / "notes.txt"
     for file in (first, second):
         file.write_bytes(GATE)
     other.write_text("x")
-    assert key_files([first, other, second]) == [first, second]
-    ui.page.import_files([first, second])
+    (tmp_path / "keys").mkdir()
+    assert key_files([first, other, second, tmp_path / "keys"]) == [first, second, tmp_path / "keys"]
+    ui.page.import_files([first])
     dialog = ui.page.dialog
     assert isinstance(dialog, AddKeyDialog) and dialog.name.text() == "Gate"
+    ui.page.import_files([second])  # waits until the first one is answered
     click(dialog.save_button)
     pump(50)
     nxt = ui.page.dialog

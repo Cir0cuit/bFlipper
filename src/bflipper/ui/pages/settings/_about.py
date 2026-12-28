@@ -24,7 +24,9 @@ from bflipper.core.qt_bridge import error_text
 from bflipper.core.runtime import InstallKind
 from bflipper.core.selfupdate import CheckResult, Release, UpdateStatus, install_source
 from bflipper.core.settings import SELF_UPDATE_ON_START, ExpertModeTaps
+from bflipper.ui import shortcuts
 from bflipper.ui.dialogs.changelog import show_changelog
+from bflipper.ui.dialogs.shortcuts import show_shortcuts
 from bflipper.ui.dialogs.update import meaningful_notes, update_heading, update_summary
 from bflipper.ui.icons import app_icon, icon
 from bflipper.ui.pages._base import AppContext
@@ -34,6 +36,7 @@ from bflipper.ui.pages.settings._licences import LicencesDialog
 from bflipper.ui.pages.settings._widgets import Section, StatusLine, switch_row
 from bflipper.ui.theme import Colors
 from bflipper.ui.updates import UpdateController
+from bflipper.ui.widgets.flow import FlowLayout
 from bflipper.ui.widgets.layout import label
 
 __all__ = ["LINKS", "AboutSection"]
@@ -113,7 +116,7 @@ class AboutSection(Section):
             lambda on: SELF_UPDATE_ON_START.set(ctx.settings, on),
         )
         self.body.addWidget(self.check_on_start)
-        links = QHBoxLayout()
+        links = FlowLayout()  # wraps in a narrow window
         self.link_buttons: dict[str, QPushButton] = {}
         for text, url in LINKS:
             button = QPushButton(text)
@@ -125,7 +128,10 @@ class AboutSection(Section):
         self.licences_button = QPushButton("Licences")
         self.licences_button.clicked.connect(self.show_licences)
         links.addWidget(self.licences_button)
-        links.addStretch(1)
+        self.shortcuts_button = QPushButton("Keyboard shortcuts")
+        self.shortcuts_button.setToolTip(f"Every shortcut in one list ({shortcuts.key_text('window.shortcuts')})")
+        self.shortcuts_button.clicked.connect(lambda: show_shortcuts(self.window()))
+        links.addWidget(self.shortcuts_button)
         self.body.addLayout(links)
         ctx.theme.changed.connect(self._on_theme)
         self._on_theme(ctx.theme.colors)

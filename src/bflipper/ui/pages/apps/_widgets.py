@@ -429,7 +429,7 @@ class ActionArea(QWidget):
         self.open_button.setVisible(self._with_open and idle_installed and can_open)
         self.delete_button.setVisible(self._with_delete and idle_installed)
         self.note.setText(view.note)
-        self.note.setVisible(self._with_note and bool(view.note) and not view.busy and not view.dialog)
+        self.note.setVisible(self._with_note and bool(view.note) and not view.dialog)
         self.error.show_text(error)
 
 

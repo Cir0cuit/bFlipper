@@ -158,10 +158,13 @@ def test_pyproject_reads_the_version_from_the_package() -> None:
 
 
 def test_command_starts_at_the_entry_module() -> None:
-    """The command, ``python -m bflipper`` and the release build all start in ``__main__.main``."""
+    """The command, ``python -m bflipper`` and the release build all start in ``__main__.main``.
+
+    ``bflipper-cli`` starts in the same module, which refuses an unsupported Python first.
+    """
     project = pyproject()["project"]
     assert project["gui-scripts"] == {"bflipper": "bflipper.__main__:main"}
-    assert "scripts" not in project
+    assert project["scripts"] == {"bflipper-cli": "bflipper.__main__:command_line"}
 
 
 # ------------------------------------------------------------------------------------------- Python
@@ -214,6 +217,13 @@ def test_platform_bluetooth_packages_are_named() -> None:
     assert "from winrt.windows.devices.enumeration " in source
 
 
+def test_the_pyside_that_ends_python_311_is_left_out() -> None:
+    """PySide6 6.12.0 loses references to ``None`` there; 6.11.3 and 6.12.1 do not."""
+    (pyside,) = [r for r in map(Requirement, pyproject()["project"]["dependencies"]) if r.name == "PySide6"]
+    assert "6.12.0" not in pyside.specifier
+    assert {"6.10.3", "6.11.3", "6.12.1"} == set(pyside.specifier.filter(["6.10.3", "6.11.3", "6.12.0", "6.12.1"]))
+
+
 def test_build_extra_pins_pyinstaller() -> None:
     extras = pyproject()["project"]["optional-dependencies"]
     assert [re.fullmatch(r"pyinstaller==\d+(\.\d+)+", line) is not None for line in extras["build"]] == [True]
@@ -258,6 +268,15 @@ def test_lock_has_a_wheel_for_intel_macos() -> None:
     # The two cryptography entries are that rule at work: one per kind of system.
     versions = sorted(Version(package["version"]) for package in packages() if package["name"] == "cryptography")
     assert len(versions) == 2 and versions[0] < Version("49") <= versions[1], versions
+
+
+def test_lock_has_a_wheel_for_arm64_linux() -> None:
+    """The ARM64 AppImage is built from wheels like the others."""
+    for package in packages():
+        wheels = wheel_names(package)
+        linux = [wheel for wheel in wheels if "manylinux" in wheel or "-linux_" in wheel]
+        if linux and not any(wheel.endswith("-none-any.whl") for wheel in wheels):
+            assert any("aarch64" in wheel for wheel in linux), package["name"]
 
 
 def test_lock_was_made_from_this_pyproject() -> None:
@@ -313,8 +332,10 @@ def test_pinned_uv_is_checked_by_hash_and_new_enough() -> None:
     match = re.fullmatch(r"uv==(\d+\.\d+\.\d+)((?: --hash=sha256:[0-9a-f]{64})+)", requirement)
     assert match is not None, requirement
     hashes = match.group(2).split()
-    # One wheel each for Windows x64, Linux x86_64, macOS arm64 and macOS x86_64.
-    assert len(hashes) == len(set(hashes)) == 4
+    # One wheel each for Windows x64, Linux x86_64 and ARM64, macOS arm64 and macOS x86_64.
+    assert len(hashes) == len(set(hashes)) == 5
+    text = read("packaging", "requirements-uv.txt")
+    assert len(re.findall(rf"^#     uv-{re.escape(match.group(1))}-py3-none-\S+\.whl  ", text, re.M)) == 5
     required = pyproject()["tool"]["uv"]["required-version"]
     assert re.fullmatch(r">=\d+\.\d+\.\d+", required), required
     assert Version(match.group(1)) in SpecifierSet(required)
@@ -356,7 +377,10 @@ def test_ci_tests_every_supported_python() -> None:
     # Linux gets every Python in both cases; what a private repository leaves out stands in the
     # other branch: Windows with every Python, and macOS.
     private, public = rows.split('\n          if [ "$PRIVATE" = "true" ]; then\n', 1)[1].split("          else\n", 1)
-    assert rows.count('row ubuntu-latest "$python" false\n') == 1 and "ubuntu-latest" not in private + public
+    assert rows.count('row ubuntu-latest "$python" false\n') == 1 and "ubuntu" not in private + public
+    # Linux on ARM64 runs with the build Python, on the image the release is built on.
+    assert rows.count('          row ubuntu-24.04-arm "$build" false\n') == 1
+    assert "row ubuntu-24.04-arm linux-arm64 " in read(".github", "workflows", "release.yml")
     assert [line.strip() for line in private.splitlines()] == ['row windows-latest "$build" false']
     assert 'row windows-latest "$python" false\n' in public
     # macOS runs once, on the build Python, and does not block.
@@ -423,7 +447,11 @@ def test_private_repository_tests_without_macos_and_with_one_python_on_windows(t
     supported, build = supported_pythons(), dotted(preflight().BUILD_PYTHON)
     assert build in supported
     rows = chosen_rows(True, tmp_path)
-    assert rows == [*(("ubuntu-latest", python, False) for python in supported), ("windows-latest", build, False)]
+    assert rows == [
+        *(("ubuntu-latest", python, False) for python in supported),
+        ("ubuntu-24.04-arm", build, False),
+        ("windows-latest", build, False),
+    ]
     assert not [system for system, _python, _experimental in rows if "macos" in system]
 
 
@@ -432,6 +460,7 @@ def test_public_repository_tests_every_python_on_linux_and_windows_and_tries_mac
     supported, build = supported_pythons(), dotted(preflight().BUILD_PYTHON)
     assert chosen_rows(False, tmp_path) == [
         *(("ubuntu-latest", python, False) for python in supported),
+        ("ubuntu-24.04-arm", build, False),
         *(("windows-latest", python, False) for python in supported),
         ("macos-latest", build, True),  # reports, does not block
     ]
@@ -466,6 +495,7 @@ def test_ci_runs_once_for_each_commit() -> None:
         "    paths-ignore: ['**.md', 'docs/**']",
         "  pull_request:",
         "    paths-ignore: ['**.md', 'docs/**']",
+        "  workflow_dispatch:",  # by hand, for a branch that is not on dev yet
     ]
     # That leaves no commit out as long as main gets its commits from dev alone, which is how
     # a release is made; the Release workflow refuses a tag on any other commit and runs the

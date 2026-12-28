@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import ClassVar, TypeVar
 
 from PySide6.QtCore import Signal
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QWidget
 
 from bflipper.core.connection import Notice, NoticeAction, Status, unavailable, waiting_text
@@ -22,7 +23,15 @@ from bflipper.core.qt_bridge import DeviceController, NetPool
 from bflipper.core.settings import SettingsStore
 from bflipper.ui.theme import ThemeManager
 
-__all__ = ["AppContext", "Page", "register_page", "registered_pages"]
+__all__ = [
+    "AppContext",
+    "Command",
+    "Page",
+    "ShowFolder",
+    "ShowRemote",
+    "register_page",
+    "registered_pages",
+]
 
 P = TypeVar("P", bound="type[Page]")
 
@@ -37,7 +46,8 @@ class AppContext:
         settings: settings store; pages keep their values in ``settings.get/set(<section>, ...)``.
         theme: colours and theme changes.
         navigate: ``navigate(section)`` shows another page.
-        notify: ``notify(text)`` shows a short message in the status bar.
+        notify: ``notify(text, action_text="", action=None, *, error=False)`` shows a short notice in the
+            window, with a button when there is an action ("Undo"), and in the tray while the window is hidden.
         open_action: ``open_action(action)`` shows the page that handles a parsed link
             (:mod:`bflipper.core.deeplink`) and passes it on; ``False`` if no page took it.
         choose_device: opens the dialog to pick a Flipper (``None``: send the user to the Device page).
@@ -52,7 +62,7 @@ class AppContext:
     settings: SettingsStore
     theme: ThemeManager
     navigate: Callable[[str], None]
-    notify: Callable[[str], None]
+    notify: Callable[..., None]
     open_action: Callable[[object], bool] = lambda _action: False
     choose_device: Callable[[], None] | None = None
 
@@ -63,14 +73,18 @@ class AppContext:
         """
         return unavailable(status or self.controller.status, purpose)
 
-    def waiting_text(self, text: str, status: Status | None = None) -> str:
+    def waiting_text(self, text: str, status: Status | None = None, *, waits: str = "") -> str:
         """Text for a device job that was submitted and has not reported anything yet.
 
-        ``text`` when nothing holds the Flipper, else what the job waits for: the archive sync
-        or a firmware update (``controller.exclusive``). Draw it again on ``state_changed`` and
-        on ``exclusive_changed``; a ``state_changed`` handler passes the ``status`` it was given.
+        ``text`` when nothing holds the Flipper, else what the job waits for: the archive sync, a
+        firmware update (``controller.exclusive``), the command line or a backup
+        (``controller.occupied``; whoever sets that passes its own name as ``waits``).
+        Draw it again on ``state_changed`` and on ``exclusive_changed``; a ``state_changed``
+        handler passes the ``status`` it was given.
         """
-        return waiting_text(status or self.controller.status, text, self.controller.exclusive)
+        controller = self.controller
+        occupied = controller.occupied if controller.occupied != waits else ""
+        return waiting_text(status or controller.status, text, controller.exclusive, occupied)
 
     def notice_button(self, notice: Notice | None) -> tuple[str, Callable[[], None] | None]:
         """Text and action of the button that goes with ``notice`` (``("", None)`` for no button)."""
@@ -79,6 +93,11 @@ class AppContext:
         if notice is not None and notice.action is NoticeAction.DEVICE:
             return "Open Device page", lambda: self.navigate("device")
         return "", None
+
+    def show_remote(self) -> None:
+        """Show the remote control of the Device page, the screen and buttons of the Flipper."""
+        if not self.open_action(ShowRemote()):
+            self.navigate("device")
 
     def connect_flipper(self) -> None:
         """What every "Connect" button does: connect the saved Flipper, or let the user pick one."""
@@ -90,6 +109,48 @@ class AppContext:
             self.choose_device()
         else:
             self.navigate("device")
+
+
+@dataclass(frozen=True)
+class ShowFolder:
+    """For ``ctx.open_action``: show the folder ``path`` of the Flipper on the Files page."""
+
+    path: str
+
+
+@dataclass(frozen=True)
+class ShowRemote:
+    """For ``ctx.open_action``: show the remote control on the Device page."""
+
+
+@dataclass(frozen=True)
+class Command:
+    """Something of a page that quick open (Ctrl+K) offers. See :meth:`Page.commands`.
+
+    Attributes:
+        title: what the user reads and types.
+        run: does it, on the GUI thread, after the page was shown. It must not send a signal,
+            emulate or delete anything: it opens the place where the user can do that.
+        kind: what it is: ``"Action"``, ``"Key"`` or ``"App"``.
+        detail: small text beside the title (a folder, a file type).
+        keywords: other words it is found by.
+        disabled: why it cannot be used now, for the user; ``""`` when it can.
+        shortcut: name in :mod:`bflipper.ui.shortcuts` of the key that does the same.
+        show_page: show the page first.
+        favorite: comes before the others of its kind.
+        icon: picture, else the one of the page.
+    """
+
+    title: str
+    run: Callable[[], None]
+    kind: str = "Action"
+    detail: str = ""
+    keywords: str = ""
+    disabled: str = ""
+    shortcut: str = ""
+    show_page: bool = True
+    favorite: bool = False
+    icon: QIcon | None = None
 
 
 class Page(QWidget):
@@ -126,9 +187,24 @@ class Page(QWidget):
     def shutdown(self) -> None:
         """Called once when the app quits (cancel jobs, close files)."""
 
+    def busy_reason(self) -> str:
+        """What quitting would cut off, e.g. ``"Uploading files"``; ``""`` when nothing is lost.
+
+        The window asks before it quits while a page has a reason. A sync has none: the next one
+        makes up for it. A firmware update is ``controller.exclusive``, not a page's reason.
+        """
+        return ""
+
     def open_action(self, action: object) -> bool:
-        """Handle a parsed link (:mod:`bflipper.core.deeplink`); ``False`` if the page does not."""
+        """Handle a parsed link (:mod:`bflipper.core.deeplink`), :class:`ShowFolder` or :class:`ShowRemote`.
+
+        ``False`` if it is not for this page.
+        """
         return False
+
+    def commands(self) -> list[Command]:
+        """What quick open (Ctrl+K) offers of this page, besides the page itself. Asked each time it opens."""
+        return []
 
     def reset(self) -> None:
         """The open section was clicked again: go back to the page's first screen (Android re-tap)."""

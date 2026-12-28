@@ -42,13 +42,13 @@ class AppSection(Section):
         )
         self.firmware_notify = switch_row(
             "New firmware notice",
-            "Tell me when new firmware is available (checked when the Flipper connects).",
+            "Tell me when new official firmware is available (checked when the Flipper connects).",
             FIRMWARE_NOTIFY.get(store),
             lambda on: FIRMWARE_NOTIFY.set(store, on),
         )
         self.channel = combo_row(
             "Firmware channel",
-            "Which firmware the update card offers first.",
+            "Which channel of official firmware the update card shows first.",
             FIRMWARE_CHANNELS,
             FIRMWARE_CHANNEL.get(store),
             lambda value: FIRMWARE_CHANNEL.set(store, value),

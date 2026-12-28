@@ -51,6 +51,7 @@ import httpx
 
 from bflipper import __version__
 from bflipper.core import paths, runtime
+from bflipper.core.http import SharedClient
 from bflipper.core.runtime import InstallKind
 from bflipper.core.settings import SELF_UPDATE_ON_START, SELF_UPDATE_PRERELEASES, SettingsStore
 from bflipper.core.updatestate import UpdateState
@@ -480,7 +481,7 @@ class SelfUpdater:
         token: str | None = None,
     ) -> None:
         self._settings = settings
-        self._client = client or httpx.Client(
+        self._client = client or SharedClient(
             timeout=_TIMEOUT,
             follow_redirects=False,
             headers={"User-Agent": f"bFlipper/{__version__}"},

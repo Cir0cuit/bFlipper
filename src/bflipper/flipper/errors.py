@@ -10,6 +10,8 @@ from typing import Any
 
 __all__ = [
     "STATUS_DESCRIPTIONS",
+    "UPDATE_INT_FULL",
+    "UPDATE_RESULTS",
     "FlipperCancelled",
     "FlipperDisconnected",
     "FlipperError",
@@ -17,10 +19,12 @@ __all__ = [
     "FlipperNotPaired",
     "FlipperPortBusy",
     "FlipperRebooting",
+    "FlipperStillCopying",
     "FlipperTimeout",
     "FlipperUnsupported",
     "RpcAppActive",
     "RpcError",
+    "SubGhzRefused",
 ]
 
 
@@ -46,11 +50,18 @@ class FlipperRebooting(FlipperDisconnected):
 
 
 class FlipperPortBusy(FlipperError):
-    """Another program holds the serial port open (qFlipper, fbt, a serial monitor, ...)."""
+    """Another program holds the serial port open (qFlipper, fbt, a serial monitor, ...) or the Bluetooth link."""
 
 
 class FlipperTimeout(FlipperError):
     """The device did not answer within the allotted time."""
+
+
+class FlipperStillCopying(FlipperTimeout):
+    """No reply to a rename or move yet: the Flipper copies the files and is most likely still at it.
+
+    Restarting it now would cut the copy off, so this never comes with that advice.
+    """
 
 
 class FlipperCancelled(FlipperError):
@@ -66,6 +77,13 @@ class RpcAppActive(FlipperError):
 
     Apps started with ``args="RPC"`` are bound to the RPC session; the firmware sends them
     ``RpcAppEventTypeSessionClose`` when the session ends (``rpc_app.c``) and they exit.
+    """
+
+
+class SubGhzRefused(FlipperError):
+    """bFlipper does not ask the Flipper to send this file: its firmware cannot, and may crash.
+
+    The message is meant for the user.
     """
 
 
@@ -112,6 +130,28 @@ STATUS_DESCRIPTIONS: dict[int, str] = {
 }
 
 
+#: ``UpdatePrepareResult`` of the firmware (``lib/update_util/update_operation.h``, the same in every
+#: fork): number -> (name, text for the user). ``system_update_response.code`` is this number cast to
+#: the protobuf enum, whose names are one off from 7 on: the firmware added
+#: ``ManifestPointerCheckError`` in July 2023 and ``system.proto`` did not follow.
+UPDATE_RESULTS: dict[int, tuple[str, str]] = {
+    0: ("OK", "no error"),
+    1: ("ManifestPathInvalid", "the update has an invalid name or location"),
+    2: ("ManifestFolderNotFound", "the update folder is missing"),
+    3: ("ManifestInvalid", "the update's description is damaged"),
+    4: ("StageMissing", "the update has no loader"),
+    5: ("StageIntegrityError", "the update's loader is damaged"),
+    6: ("ManifestPointerCreateError", "the pointer to the update could not be written"),
+    7: ("ManifestPointerCheckError", "the pointer to the update could not be read back; the SD card may be damaged"),
+    8: ("TargetMismatch", "the update is for other hardware"),
+    9: ("OutdatedManifestVersion", "the update is too old for this firmware"),
+    10: ("IntFull", "there is not enough free space on the SD card"),
+    11: ("UnspecifiedError", "unknown error"),
+}
+UPDATE_INT_FULL = 10
+"""``IntFull``: less than 8 KB free for ``/int``, which current firmware keeps on the SD card."""
+
+
 def _status_name(status: int) -> str:
     """Return the ``PB.CommandStatus`` enum name for ``status`` (``UNKNOWN_<n>`` if unknown)."""
     try:
@@ -131,13 +171,16 @@ class RpcError(FlipperError):
         message: optional extra context supplied by the caller.
         reply: the failing ``PB.Main`` reply part when known (some errors carry a payload, e.g.
             ``system_update_response.code``), else ``None``.
+        update_code: why the Flipper refused a firmware update, a key of :data:`UPDATE_RESULTS`,
+            else ``None``.
     """
 
-    def __init__(self, status: int, message: str = "", *, reply: Any = None) -> None:
+    def __init__(self, status: int, message: str = "", *, reply: Any = None, update_code: int | None = None) -> None:
         self.status: int = int(status)
         self.status_name: str = _status_name(self.status)
         self.message: str = message
         self.reply: Any = reply
+        self.update_code: int | None = update_code
         description = STATUS_DESCRIPTIONS.get(self.status, "unknown status")
         text = f"RPC error {self.status_name} ({self.status}): {description}"
         if message:

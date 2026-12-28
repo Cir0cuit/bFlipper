@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import threading
 import time
@@ -11,8 +12,9 @@ from typing import Any
 
 import pytest
 from helpers import USB
-from PySide6.QtGui import QColor, QIcon, QImage
-from PySide6.QtWidgets import QApplication, QCheckBox, QFileDialog, QToolButton
+from PySide6.QtCore import QTimer
+from PySide6.QtGui import QAction, QColor, QIcon, QImage
+from PySide6.QtWidgets import QApplication, QCheckBox, QFileDialog, QMessageBox, QSystemTrayIcon, QToolButton
 
 from bflipper import resources
 from bflipper.core.emulate import EmulateConfig
@@ -21,10 +23,13 @@ from bflipper.core.qt_bridge import DeviceController, NetPool
 from bflipper.core.settings import SavedDevice, SettingsStore
 from bflipper.flipper.errors import FlipperNotFound
 from bflipper.flipper.screen import blank_frame
+from bflipper.ui import main_window
 from bflipper.ui.main_window import MainWindow
 from bflipper.ui.pages import registered_pages
 from bflipper.ui.theme import DARK, LIGHT, ThemeManager
 from bflipper.ui.widgets.flipper_mockup import FlipperMockup
+
+pytestmark = pytest.mark.usefixtures("mocked_web")
 
 SECTIONS = ["device", "archive", "apps", "tools", "files", "settings"]
 
@@ -60,6 +65,53 @@ def test_navigate_switches_page_and_remembers_it(window: MainWindow) -> None:
     assert SettingsStore().settings.last_section == "files"
 
 
+def _no_replace(*_args: Any) -> None:
+    raise PermissionError(13, "The process cannot access the file")
+
+
+def test_pages_work_while_the_settings_cannot_be_saved(
+    window: MainWindow, qtbot: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    window.show()
+    shown: list[str] = []
+    for page in window.pages:
+        monkeypatch.setattr(page, "on_show", lambda section=page.section: shown.append(section))
+    monkeypatch.setattr(os, "replace", _no_replace)
+    for section in ("archive", "tools", "archive"):
+        window.navigate(section)
+    assert shown == ["archive", "tools", "archive"]
+    qtbot.waitUntil(lambda: window.toasts.current is not None, timeout=5000)
+    notice = window.toasts.current
+    assert notice is not None and notice.error and notice.text.startswith("Your settings could not be saved: ")
+    assert window.toasts.pending == 0  # said once
+    window.close()
+    assert window._quitting
+
+
+def test_settings_that_could_not_be_saved_are_saved_at_quit(
+    window: MainWindow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", _no_replace)
+        window.navigate("tools")
+    assert SettingsStore().settings.last_section == "device"
+    window.quit_app()  # hidden: no geometry to save, only what is left over
+    assert SettingsStore().settings.last_section == "tools"
+
+
+def test_a_damaged_settings_file_is_mentioned(qapp: QApplication, qtbot: Any, bflipper_home: Path) -> None:
+    path = SettingsStore().path
+    path.write_text('{"theme": "da', encoding="utf-8")
+    settings = SettingsStore()
+    controller = DeviceController(settings, opener=_no_device, battery_interval=0)
+    win = MainWindow(controller, NetPool(), settings, ThemeManager(qapp, "light"), use_tray=False)
+    qtbot.addWidget(win)
+    assert win.toasts.current is not None and win.toasts.current.error
+    assert "settings.json.bad" in win.toasts.current.text
+    win.quit_app()
+    controller.wait_stopped()
+
+
 def test_status_widget_follows_connection(window: MainWindow, qtbot: Any) -> None:
     status = window._status
     window.controller.connect_device(SavedDevice("usb", "", "Fakey"))
@@ -73,6 +125,44 @@ def test_status_widget_follows_connection(window: MainWindow, qtbot: Any) -> Non
     window.controller.forget_device()
     qtbot.waitUntil(lambda: status._name.text() == "No Flipper", timeout=5000)
     assert status._state.text() == "No device"
+
+
+@pytest.fixture
+def tray_window(qapp: QApplication, qtbot: Any, monkeypatch: pytest.MonkeyPatch) -> Iterator[MainWindow]:
+    """A window with a tray icon; its attempts to connect fail and are half a minute apart."""
+    monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", staticmethod(lambda: True))
+    monkeypatch.setattr(QSystemTrayIcon, "showMessage", lambda *_a: None)
+    settings = SettingsStore()
+    controller = DeviceController(settings, opener=_no_device, battery_interval=0, reconnect_delays=(30.0,))
+    win = MainWindow(controller, NetPool(), settings, ThemeManager(qapp, "light"))
+    qtbot.addWidget(win)
+    assert win.tray is not None
+    yield win
+    win.quit_app()
+    controller.wait_stopped()
+
+
+def test_try_now_while_waiting_for_the_next_attempt(tray_window: MainWindow, qtbot: Any) -> None:
+    window, opens = tray_window, []
+
+    def opener(target: SavedDevice) -> Any:
+        opens.append(target)
+        return _no_device(target)
+
+    window.controller.service._opener = opener
+    retry, tray_retry = window._status._retry, window._tray_retry
+    assert not retry.isVisible() and not tray_retry.isVisible()
+    window.controller.connect_device(SavedDevice("usb", "", "Fakey"))
+    qtbot.waitUntil(lambda: window._status.reason.text() == "No Flipper found.", timeout=5000)
+    for count, action in enumerate((retry, tray_retry), start=2):
+        assert action.isVisible() and action.isEnabled() and action.text() == "Try now"
+        action.trigger()
+        qtbot.waitUntil(lambda count=count: len(opens) == count, timeout=5000)
+    window.controller.set_exclusive("Updating the firmware")
+    assert not retry.isEnabled() and not tray_retry.isEnabled()
+    window.controller.set_exclusive("")
+    window.controller.disconnect_device()
+    qtbot.waitUntil(lambda: not retry.isVisible() and not tray_retry.isVisible(), timeout=5000)
 
 
 def test_theme_switch(qapp: QApplication) -> None:
@@ -232,6 +322,104 @@ def test_quit_does_not_block_on_a_running_job(qapp: QApplication, qtbot: Any, fa
     assert not fake.is_open
 
 
+# ------------------------------------------------------------------ quitting while something runs
+
+
+class Answer:
+    """Stands in for the question before a quit; answers ``quit`` and keeps the reasons."""
+
+    def __init__(self, quits: bool = False) -> None:
+        self.quits = quits
+        self.reasons: list[str] = []
+
+    def __call__(self, _parent: Any, reason: str) -> bool:
+        self.reasons.append(reason)
+        return self.quits
+
+
+@pytest.fixture
+def answer(monkeypatch: pytest.MonkeyPatch) -> Answer:
+    stub = Answer()
+    monkeypatch.setattr(main_window, "_confirm_quit", stub)
+    return stub
+
+
+def _tray_quit(window: MainWindow) -> QAction:
+    assert window.tray is not None
+    return next(action for action in window.tray.contextMenu().actions() if action.text() == "Quit")
+
+
+def test_closing_the_window_during_a_firmware_update_asks_first(window: MainWindow, answer: Answer) -> None:
+    window.show()
+    window.controller.set_exclusive("Updating the firmware")
+    assert not window.close()
+    assert answer.reasons == ["Updating the firmware"] and window.isVisible() and not window._quitting
+    answer.quits = True
+    assert window.close() and window._quitting
+
+
+def test_the_trays_quit_asks_first(tray_window: MainWindow, answer: Answer) -> None:
+    window = tray_window
+    window.controller.set_exclusive("Updating the firmware")
+    _tray_quit(window).trigger()
+    assert answer.reasons == ["Updating the firmware"] and not window._quitting
+    assert window.isVisible()  # it was in the tray; the question needs it
+    assert window.close() is False and not window.isVisible()  # into the tray: nothing ends, nothing to ask
+    assert len(answer.reasons) == 1
+    window.controller.set_exclusive("")
+    _tray_quit(window).trigger()
+    assert window._quitting and len(answer.reasons) == 1
+
+
+def test_a_page_or_an_update_of_bflipper_can_be_busy(
+    window: MainWindow, answer: Answer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert window.busy_reason() == ""
+    monkeypatch.setattr(window.pages[SECTIONS.index("files")], "busy_reason", lambda: "Uploading files")
+    assert not window.request_quit()
+    window.busy_checks.append(lambda: "Installing an update")
+    assert not window.request_quit()
+    window.controller.set_exclusive("Updating the firmware")
+    assert not window.request_quit()
+    assert answer.reasons == ["Uploading files", "Installing an update", "Updating the firmware"]
+
+
+def test_nothing_is_asked_when_idle_or_when_the_program_quits_itself(window: MainWindow, answer: Answer) -> None:
+    window.show()
+    window.controller.set_exclusive("Updating the firmware")
+    window.quit_app()  # the hand-over to a new version, the end of the event loop
+    assert window._quitting and answer.reasons == []
+
+
+def test_a_log_out_is_not_held_up(tray_window: MainWindow, qapp: QApplication, answer: Answer) -> None:
+    window = tray_window
+    window.show()
+    window.controller.set_exclusive("Updating the firmware")
+    window._on_session_end(None)
+    assert window.close() and window._quitting and answer.reasons == []
+
+
+@pytest.mark.parametrize("button", ["Keep running", "Quit anyway"])
+def test_the_question_keeps_running_by_default(window: MainWindow, button: str) -> None:
+    window.show()
+    seen: list[tuple[str, str]] = []
+
+    def click() -> None:
+        box = QApplication.activeModalWidget()
+        assert isinstance(box, QMessageBox)
+        default = box.defaultButton()
+        seen.append((box.text(), default.text() if default is not None else ""))
+        assert not window.request_quit()  # asked again from the tray meanwhile: one question is enough
+        next(b for b in box.buttons() if b.text() == button).click()
+
+    window.busy_checks.append(lambda: "Uploading <b>files</b>")
+    QTimer.singleShot(0, click)
+    assert window.request_quit() is (button == "Quit anyway")
+    assert window._quitting is (button == "Quit anyway")
+    assert seen == [("bFlipper is busy: Uploading <b>files</b>.", "Keep running")]
+    window.busy_checks.clear()  # the end of the test closes the window
+
+
 # ------------------------------------------------------------------ notices, shortcuts, badges, geometry
 
 
@@ -262,7 +450,8 @@ def test_section_shortcuts(window: MainWindow) -> None:
     assert window.current_page is not None and window.current_page.section == SECTIONS[4]
     shortcuts[QKeySequence("Ctrl+,").toString()].activated.emit()
     assert window.current_page is not None and window.current_page.section == "settings"
-    assert window._nav.item(0).toolTip().endswith("(Ctrl+1)")
+    first = QKeySequence("Ctrl+1").toString(QKeySequence.SequenceFormat.NativeText)  # a Mac: another name
+    assert window._nav.item(0).toolTip().endswith(f"({first})")
 
 
 def test_clicking_the_open_section_resets_it(window: MainWindow, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -472,9 +472,7 @@ def connect_actions(
         manifest = model.manifest(uid)
         if manifest is None:
             return
-        text = ""
-        if model.has_backup(manifest):
-            text = "The version included with your firmware will be put back."
+        text = model.delete_note(manifest)
         card = app_card(ctx, model, images, uid, app, name)
         if confirm(area, ctx.theme, "Delete this app?", text, "Delete", card=card, danger=True):
             model.uninstall(manifest)

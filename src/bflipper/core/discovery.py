@@ -11,15 +11,18 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from types import ModuleType
 from typing import Any
 
 from bflipper.core.errors import BleUnavailable
+from bflipper.core.linklock import LinkLock
 from bflipper.core.settings import SavedDevice
 from bflipper.flipper.device import FlipperDevice
-from bflipper.flipper.transport import find_flipper_ports
+from bflipper.flipper.errors import FlipperNotFound
+from bflipper.flipper.transport import PortInfo, find_flipper_ports
 
 __all__ = [
     "PAIR_TIMEOUT_S",
@@ -32,6 +35,7 @@ __all__ = [
     "pair",
     "scan_ble",
     "unpair",
+    "usb_ports",
 ]
 
 #: Seconds a pairing may take before :func:`pair` gives it up.
@@ -82,6 +86,75 @@ def list_usb() -> list[Candidate]:
     ]
 
 
+def usb_ports(target: SavedDevice) -> list[str]:
+    """The USB ports ``target`` can be opened on now, the best one first; empty when it is not there."""
+    return _matching(target, find_flipper_ports())
+
+
+def _matching(target: SavedDevice, found: list[PortInfo]) -> list[str]:
+    """The ports among ``found`` that are ``target``.
+
+    The name decides (the USB serial number is ``flip_<name>``; Windows upper-cases it): the
+    port of a Flipper depends on what else is plugged in. The saved port counts when no
+    Flipper has the name, because the Flipper may have been renamed.
+    """
+    if not target.address:
+        return [port.device for port in found]  # any Flipper
+    name = target.name.casefold()
+    named = [port.device for port in found if name and (port.name or "").casefold() == name]
+    if named:
+        return sorted(named, key=lambda device: device != target.address)
+    if any(port.device == target.address for port in found):
+        return [target.address]
+    return [found[0].device] if not name and len(found) == 1 else []
+
+
+def _usb_port(target: SavedDevice) -> str | None:
+    """The port to open for ``target``; ``None`` lets the transport take the first Flipper.
+
+    Raises:
+        FlipperNotFound: only another Flipper is there, or the saved port is another device now.
+            Such a port is never opened: that toggles DTR and writes to it, which resets many boards.
+    """
+    if not target.address:
+        return None
+    found = find_flipper_ports()
+    ports = _matching(target, found)
+    if ports:
+        return ports[0]
+    if found:
+        others = ", ".join(port.name or port.device for port in found)
+        many = len(found) > 1
+        raise FlipperNotFound(
+            f"{_usb_name(target)} is not connected over USB. "
+            f"{'Other Flippers are' if many else 'Another Flipper is'}: {others}."
+        )
+    if _is_other_device(target.address):
+        raise FlipperNotFound(_not_on_usb(target))
+    return target.address  # not listed as a Flipper, but nothing says that it is not one
+
+
+def _is_other_device(address: str) -> bool:
+    """``True`` if the port ``address`` is a USB device that is not a Flipper (none is listed)."""
+    try:
+        from serial.tools import list_ports
+
+        return any(port.device == address and port.vid is not None for port in list_ports.comports())
+    except Exception:  # noqa: BLE001 - depends on the host OS; opening the port tells the rest
+        return False
+
+
+def _usb_name(target: SavedDevice) -> str:
+    return target.name or "Your Flipper"
+
+
+def _not_on_usb(target: SavedDevice) -> str:
+    return (
+        f"{_usb_name(target)} is not connected over USB. Check the cable. "
+        "If the Flipper is locked with a PIN, unlock it first."
+    )
+
+
 def scan_ble(timeout: float = 5.0) -> list[Candidate]:
     """Scan for Flippers over Bluetooth for ``timeout`` seconds.
 
@@ -117,18 +190,36 @@ def is_bonded(address: str) -> bool:
     return bool(_ble_module("ble_pair").is_bonded(address))
 
 
-def open_device(target: SavedDevice) -> FlipperDevice:
+def open_device(target: SavedDevice, cancel_event: threading.Event | None = None) -> FlipperDevice:
     """Open ``target`` and return a device in RPC mode with the screen stream off.
 
-    The stream is started on demand (critic §6: streaming slows BLE down).
+    A Bluetooth attempt can take 30 s and more; setting ``cancel_event`` ends it.
+
+    The stream is started on demand (critic §6: streaming slows BLE down). A Flipper on USB is
+    found by its name, also on another port than the saved one (:func:`usb_ports`).
 
     Raises:
         BleUnavailable: a BLE target without Bluetooth support.
+        FlipperCancelled: ``cancel_event`` was set.
+        FlipperPortBusy: another program uses the port, or another bFlipper program the Bluetooth link.
         FlipperError: the connection failed.
     """
     if target.transport == "usb":
-        return FlipperDevice.open(target.address or None, stream_screen=False)
+        port = _usb_port(target)
+        try:
+            return FlipperDevice.open(port, stream_screen=False, cancel_event=cancel_event)
+        except FlipperNotFound as exc:
+            if port is None:
+                raise
+            raise FlipperNotFound(_not_on_usb(target)) from exc
+    lock = LinkLock(target.address)
     try:
-        return FlipperDevice.open_ble(target.address, stream_screen=False)
+        return FlipperDevice.open_ble(
+            target.address, stream_screen=False, cancel_event=cancel_event, on_closed=lock.release
+        )
     except ImportError as exc:
+        lock.release()
         raise BleUnavailable(str(exc)) from exc
+    except BaseException:
+        lock.release()
+        raise

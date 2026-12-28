@@ -175,7 +175,7 @@ def test_check_remote_name() -> None:
 
 @pytest.fixture
 def device(fake: Any) -> Iterator[FlipperDevice]:
-    dev = FlipperDevice.open("fake", serial_factory=lambda _port: fake, stream_screen=False)
+    dev = FlipperDevice.open("fake", serial_factory=fake.open_port, stream_screen=False)
     try:
         yield dev
     finally:
@@ -244,27 +244,26 @@ def test_tap_uses_press_release_on_new_firmware(device: FlipperDevice, fake: Any
         "app_start_request",
         "app_load_file_request",
         "app_button_press_release_request",
-        "app_exit_request",
     ]
     start, load, press = [r for r in fake.rpc_requests if r.WhichOneof("content").startswith("app_")][:3]
     assert (start.app_start_request.name, start.app_start_request.args) == ("Infrared", "RPC")
     assert load.app_load_file_request.path == path
     assert press.app_button_press_release_request.index == 2
     assert press.app_button_press_release_request.args == ""
-    assert fake.running_app is None
+    device.close_idle_app()
+    assert "app_exit_request" in _ir_requests(fake) and fake.running_app is None
 
 
 def test_tap_on_older_firmware_presses_and_releases(device: FlipperDevice, fake: Any) -> None:
     path = _put_remote(fake)
-    begin = time.monotonic()
+    begin = time.perf_counter()
     IrEmitter().tap(device, path, 1, api=(0, 24))
-    assert time.monotonic() - begin >= 0.5
+    assert time.perf_counter() - begin >= 0.5
     assert _ir_requests(fake) == [
         "app_start_request",
         "app_load_file_request",
         "app_button_press_request",
         "app_button_release_request",
-        "app_exit_request",
     ]
     press = next(r for r in fake.rpc_requests if r.WhichOneof("content") == "app_button_press_request")
     assert press.app_button_press_request.index == 1
@@ -275,6 +274,7 @@ def test_firmware_before_0_21_sends_by_name(device: FlipperDevice, fake: Any) ->
     IrEmitter().tap(device, path, 1, name="Vol_up", api=(0, 20))
     press = next(r for r in fake.rpc_requests if r.WhichOneof("content") == "app_button_press_request")
     assert press.app_button_press_request.args == "Vol_up"
+    device.close_idle_app()
     with pytest.raises(IrSendError):
         IrEmitter().tap(device, path, 1, api=(0, 20))
     assert fake.running_app is None
@@ -292,10 +292,9 @@ def test_hold_press_and_release(device: FlipperDevice, fake: Any) -> None:
     assert emitter.active
     assert fake.ui.app_button == "0" and fake.ui.app_loaded_file == path
     emitter.release(device)
-    assert not emitter.active and fake.running_app is None
-    assert _ir_requests(fake)[-2:] == ["app_button_release_request", "app_exit_request"]
+    assert not emitter.active and fake.running_app == "Infrared"  # it waits for the next signal
     emitter.release(device)  # nothing active: no request
-    assert _ir_requests(fake)[-1] == "app_exit_request"
+    assert _ir_requests(fake)[-1] == "app_button_release_request"
 
 
 def test_a_new_press_stops_the_running_one(device: FlipperDevice, fake: Any) -> None:
@@ -303,8 +302,11 @@ def test_a_new_press_stops_the_running_one(device: FlipperDevice, fake: Any) -> 
     emitter = IrEmitter()
     emitter.press(device, path, 0, api=(0, 25))
     emitter.press(device, path, 1, api=(0, 25))
-    assert _ir_requests(fake).count("app_start_request") == 2
-    assert _ir_requests(fake)[3:5] == ["app_button_release_request", "app_exit_request"]
+    assert _ir_requests(fake)[2:] == [
+        "app_button_press_request",
+        "app_button_release_request",
+        "app_button_press_request",
+    ]
     emitter.release(device)
 
 

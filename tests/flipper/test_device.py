@@ -11,12 +11,14 @@ from typing import Any
 
 import pytest
 
+from bflipper.core.errors import failure_text
 from bflipper.flipper import keyboard
-from bflipper.flipper.device import INPUT_KEYS, STORAGE_CHUNK_SIZE, FlipperDevice
-from bflipper.flipper.errors import FlipperDisconnected, FlipperError, FlipperTimeout, RpcError
+from bflipper.flipper.device import INPUT_KEYS, STORAGE_CHUNK_SIZE, FlipperDevice, _check_path
+from bflipper.flipper.errors import FlipperDisconnected, FlipperError, FlipperStillCopying, FlipperTimeout, RpcError
 from bflipper.flipper.proto import flipper_pb2
 from bflipper.flipper.screen import ScreenFrame
 from bflipper.flipper.testing.fake_flipper import FakeFlipper
+from bflipper.flipper.testing.firmware import FirmwareProfile
 from bflipper.flipper.transport import FlipperTransport, Mode
 
 PRESS, RELEASE, SHORT, LONG, REPEAT = range(5)
@@ -66,7 +68,7 @@ def test_device_on_transport_already_in_rpc_starts_stream(transport: FlipperTran
 
 
 def test_open_classmethod(fake: FakeFlipper) -> None:
-    d = FlipperDevice.open("fake", serial_factory=lambda _p: fake)
+    d = FlipperDevice.open("fake", serial_factory=fake.open_port)
     try:
         assert d.transport.mode is Mode.RPC
         assert fake.streaming
@@ -80,7 +82,7 @@ def test_open_on_a_flipper_whose_rpc_service_hangs_sets_rpc_silent(fake: FakeFli
     # Over USB the transport logs and drops the start hook's timeout, so open() returns: the flag
     # is the only sign that the session's first request already got no reply.
     fake.rpc_hung = True
-    d = FlipperDevice.open("fake", serial_factory=lambda _p: fake, stream_screen=False, default_timeout=0.3)
+    d = FlipperDevice.open("fake", serial_factory=fake.open_port, stream_screen=False, default_timeout=0.3)
     try:
         assert d.rpc_silent
         assert [r.WhichOneof("content") for r in fake.rpc_requests] == ["desktop_status_subscribe_request"]
@@ -191,6 +193,7 @@ def test_wait_for_idle_respects_timeout_on_busy_screen(device: FlipperDevice, fa
                 device.press("down")
             except FlipperError:
                 return
+            time.sleep(0.01)  # without a pause this thread can keep the link to itself for a long time
 
     device.press("ok")  # open the menu, where up/down redraw
     t = threading.Thread(target=churn, daemon=True)
@@ -906,6 +909,75 @@ def test_app_button_press_args_limit(device: FlipperDevice, fake: FakeFlipper) -
     assert fake.mode == "rpc" and fake.ui.rpc_app
     device.app_button_press("Power")
     assert fake.ui.app_button == "Power"
+
+
+def open_on(firmware: FirmwareProfile, **options: Any) -> FlipperDevice:
+    """A device on a new simulated Flipper with ``firmware`` (``device.fake``)."""
+    flipper = FakeFlipper(firmware=firmware, **options)
+    opened = FlipperDevice.open("fake", serial_factory=flipper.open_port, stream_screen=False)
+    opened.fake = flipper  # type: ignore[attr-defined]
+    return opened
+
+
+def test_a_rename_may_take_longer_than_other_requests(any_firmware: FirmwareProfile) -> None:
+    """Official firmware and Unleashed copy the file and delete it then."""
+    device = open_on(any_firmware, rename_delay=1.0)
+    fake: FakeFlipper = device.fake  # type: ignore[attr-defined]
+    try:
+        fake.fs["/ext/big.sub"] = b"x" * 5000
+        fake.fs["/ext/many"] = None
+        fake.fs["/ext/many/a.ir"] = b"a"
+        device.transport.default_timeout = 0.3
+        device.storage_rename("/ext/big.sub", "/ext/subghz/big.sub")
+        device.storage_rename("/ext/many", "/ext/infrared/many")
+        assert fake.fs.get("/ext/subghz/big.sub") == b"x" * 5000
+        assert fake.fs.get("/ext/infrared/many/a.ir") == b"a"
+    finally:
+        device.close()
+        fake.shutdown()
+
+
+def test_the_wait_for_a_rename_grows_with_the_file(device: FlipperDevice, monkeypatch: pytest.MonkeyPatch) -> None:
+    waits: list[float] = []
+    device.ping()
+    monkeypatch.setattr(device, "_rpc", lambda _main, _what, *, timeout=None: waits.append(timeout))
+    sizes = {"/ext/small": 100, "/ext/big": 10_000_000}
+    monkeypatch.setattr(
+        device,
+        "storage_stat",
+        lambda path: {"name": path, "type": "dir" if path == "/ext/dir" else "file", "size": sizes.get(path, 0)},
+    )
+    for name in ("small", "big", "dir"):
+        device.storage_rename(f"/ext/{name}", "/ext/new", overwrite=True)
+    assert 10 < waits[0] < 30
+    assert waits[1] >= 200 and waits[2] >= 300
+
+
+def test_a_rename_without_an_answer_does_not_ask_for_a_restart(
+    device: FlipperDevice, fake: FakeFlipper, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake.fs["/ext/dir"] = None
+    device.ping()
+    fake.rename_delay = 0.6
+    monkeypatch.setattr("bflipper.flipper.device._RENAME_DIR_TIMEOUT", 0.2)
+    with pytest.raises(FlipperStillCopying, match="still moving dir") as info:
+        device.storage_rename("/ext/dir", "/ext/dir2")
+    assert "RPC" not in str(info.value) and "restart" not in failure_text(info.value)
+    assert device.ping()  # the late answer belongs to no other request
+    assert "/ext/dir2" in fake.fs
+
+
+def test_roguemaster_mounts_are_a_storage_root(device: FlipperDevice, fake: FakeFlipper) -> None:
+    """rpc_storage.c lists "mnt" while a disk image is mounted there."""
+    assert _check_path("/mnt/games/x.bin") == "/mnt/games/x.bin"
+    with pytest.raises(ValueError, match="/mnt"):
+        _check_path("/mntx")
+    with pytest.raises(ValueError, match="refusing"):
+        device.storage_delete("/mnt", recursive=True)
+    with pytest.raises(ValueError, match="root"):
+        device.storage_write("/mnt", b"")
+    with pytest.raises(RpcError):  # asked for on the Flipper, which has nothing there
+        device.storage_list("/mnt")
 
 
 def test_storage_rename_refuses_to_replace_destination(device: FlipperDevice, fake: FakeFlipper) -> None:

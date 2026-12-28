@@ -1,6 +1,7 @@
 """Where every start of bFlipper begins: the command, ``python -m bflipper`` and the release build.
 
     bFlipper [OPTION] [--] [LINK ...]
+    bFlipper --cli COMMAND ...
 
 An option counts only as the first argument:
 
@@ -11,9 +12,12 @@ An option counts only as the first argument:
                          0 when none runs or it quit, 2 when it is busy, 1 when it did not answer
 ``--unregister-links``   remove the registration for links and key files when it starts this
                          copy; 0, or 1 when the system refused
+``--cli``                the command line without a window (``bflipper.cli``); everything after it
+                         is for that. The command ``bflipper-cli`` and ``bflipper-cli.exe`` of the
+                         Windows build are the same without this option
 ``--after-update``       a normal start by the Windows installer, which may still be finishing
 
-The first four end before the application module and its log file exist. Everything else is
+The first five end before the application module and its log file exist. Everything else is
 a link or a key file to open; what follows a ``--`` is never read as an option.
 
 No syntax newer than Python 3.8 and nothing but ``_preflight`` imported at the top, so an
@@ -30,8 +34,9 @@ from typing import Any
 
 from bflipper import _preflight
 
-__all__ = ["main"]
+__all__ = ["command_line", "main"]
 
+_CLI_PROGRAM = "bflipper-cli"
 _SELF_TEST = "--self-test"
 _BEING_UPDATED = "bFlipper is being updated. Start it again when the installer has finished."
 #: How long a start by the installer waits for the installer to end, in seconds.
@@ -47,11 +52,44 @@ def _write(stream: Any, text: str) -> None:
         stream.flush()
 
 
+def _use_parent_console() -> None:
+    """Give the Windows GUI build, which has no output, the console it was started from (if any)."""
+    if sys.platform != "win32" or sys.stdout is not None:
+        return
+    import ctypes
+
+    with contextlib.suppress(AttributeError, OSError):
+        if ctypes.windll.kernel32.AttachConsole(-1):  # ATTACH_PARENT_PROCESS
+            sys.stdout = open("CONOUT$", "w", encoding="utf-8")  # noqa: SIM115 - for the whole process
+            sys.stderr = open("CONOUT$", "w", encoding="utf-8")  # noqa: SIM115
+
+
+def _is_command_line_program() -> bool:
+    """``True`` in ``bflipper-cli.exe``: the Windows build starts both programs with this module."""
+    name = os.path.splitext(os.path.basename(sys.executable or ""))[0]
+    return _preflight.is_frozen() and name.lower() == _CLI_PROGRAM
+
+
+def command_line(argv: list | None = None, program: str = _CLI_PROGRAM) -> int:
+    """The ``bflipper-cli`` command: run bFlipper without a window and return the exit code."""
+    _preflight.require_supported_python()
+    from bflipper import cli
+
+    return cli.main(argv, program=program)
+
+
 def main(argv: list | None = None) -> int:
     """Run bFlipper, or the one thing the first argument asks for, and return the exit code."""
     _preflight.require_supported_python()
     args = list(sys.argv if argv is None else argv)
+    if _is_command_line_program():
+        return command_line(args[1:])
     option = args[1] if len(args) > 1 else ""
+    if option == "--cli":
+        _use_parent_console()
+        file = (os.environ.get("APPIMAGE") if _preflight.is_frozen() else "") or args[0]
+        name = os.path.basename(file)
+        return command_line(args[2:], f"{'bflipper' if name == '__main__.py' else name} --cli")
     if option == "--version":
         from bflipper import __version__
 

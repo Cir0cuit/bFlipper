@@ -20,9 +20,9 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QRect, QRectF, QSize, QStandardPaths, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
+    QFocusEvent,
     QImage,
     QKeyEvent,
-    QKeySequence,
     QMouseEvent,
     QPainter,
     QPaintEvent,
@@ -51,6 +51,7 @@ from bflipper.core.screen import GifRecorder, render, screenshot_name, screensho
 from bflipper.core.worker import JobContext
 from bflipper.flipper.device import FlipperDevice
 from bflipper.flipper.screen import FLIPPER_ORANGE, ScreenFrame
+from bflipper.ui import shortcuts
 from bflipper.ui.pages import device_common
 from bflipper.ui.pages._base import AppContext
 from bflipper.ui.pages.device_common import StatusLine
@@ -321,10 +322,12 @@ class DPad(QWidget):
         painter.end()
 
 
-_HINT = (
-    "Click a button for a short press, hold it for a long press. "
-    "Keyboard: arrow keys, Enter for OK, Backspace for Back."
-)
+def _hint() -> str:
+    ok, back = (shortcuts.key_texts(name)[0] for name in ("remote.ok", "remote.back"))
+    return (
+        "Click a button for a short press, hold it for a long press. "
+        f"Keyboard: arrow keys, {ok} for OK, {back} for Back."
+    )
 
 
 class RemoteControlView(QWidget):
@@ -351,6 +354,7 @@ class RemoteControlView(QWidget):
         self._record_start = 0.0
         self._locked: bool | None = None
         self._pending: list[QLabel] = []
+        self._keys_down: set[str] = set()  # held on the keyboard
         self.tracker = PressTracker(self)
         self.tracker.pressed.connect(self.send_press)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -393,10 +397,10 @@ class RemoteControlView(QWidget):
         pad_row.addStretch(1)
 
         self.screenshot_button = QPushButton("Save...")
-        self.screenshot_button.setToolTip("Save the screen as a PNG file (Ctrl+S).")
+        self.screenshot_button.setToolTip(shortcuts.with_keys("Save the screen as a PNG file", "remote.save") + ".")
         self.screenshot_button.clicked.connect(self.save_screenshot)
         self.copy_button = QPushButton("Copy")
-        self.copy_button.setToolTip("Copy the screen to the clipboard (Ctrl+C).")
+        self.copy_button.setToolTip(shortcuts.with_keys("Copy the screen to the clipboard", "remote.copy") + ".")
         self.copy_button.clicked.connect(self.copy_screenshot)
         self.record_button = QPushButton("Record GIF")
         self.record_button.clicked.connect(self.toggle_recording)
@@ -411,7 +415,7 @@ class RemoteControlView(QWidget):
             options.addWidget(widget, index // 2, index % 2)
 
         self.status = StatusLine(ctx.theme)
-        self.hint = label(_HINT, "muted", wrap=True)
+        self.hint = label(_hint(), "muted", wrap=True)
         controls = QVBoxLayout()
         controls.setContentsMargins(0, 0, 0, 0)
         controls.setSpacing(12)
@@ -435,8 +439,8 @@ class RemoteControlView(QWidget):
         layout.addLayout(self.body, 1)
         layout.addWidget(self.status)
 
-        for keys, slot in (("Ctrl+S", self.save_screenshot), ("Ctrl+C", self.copy_screenshot)):
-            shortcut = QShortcut(QKeySequence(keys), self)
+        for name, slot in (("remote.save", self.save_screenshot), ("remote.copy", self.copy_screenshot)):
+            shortcut = QShortcut(shortcuts.first(name), self)
             shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
             shortcut.activated.connect(slot)
 
@@ -560,7 +564,7 @@ class RemoteControlView(QWidget):
         # A press is a device job too. Queued behind the sync, all of them would reach the Flipper in a burst.
         for button in self.buttons.values():
             button.setEnabled(connected and not syncing)
-        self.hint.setText(SYNC_BUSY_TEXT if syncing else _HINT)
+        self.hint.setText(SYNC_BUSY_TEXT if syncing else _hint())
         has_frame = self._frame is not None and connected
         self.screenshot_button.setEnabled(has_frame)
         self.copy_button.setEnabled(has_frame)
@@ -589,6 +593,7 @@ class RemoteControlView(QWidget):
             super().keyPressEvent(event)
             return
         if not event.isAutoRepeat():
+            self._keys_down.add(key)
             self.buttons_down(key, True)
             self.tracker.down(key)
         event.accept()
@@ -599,9 +604,19 @@ class RemoteControlView(QWidget):
             super().keyReleaseEvent(event)
             return
         if not event.isAutoRepeat():
-            self.buttons_down(key, False)
-            self.tracker.up(key)
+            self._key_up(key)
         event.accept()
+
+    def _key_up(self, key: str) -> None:
+        self._keys_down.discard(key)
+        self.buttons_down(key, False)
+        self.tracker.up(key)
+
+    def focusOutEvent(self, event: QFocusEvent) -> None:  # noqa: N802 - Qt API
+        """Somebody else gets the release of the keys that are held (quick open, another window)."""
+        for key in tuple(self._keys_down):
+            self._key_up(key)
+        super().focusOutEvent(event)
 
     def buttons_down(self, key: str, down: bool) -> None:
         """Show the on-screen button of ``key`` pressed while its keyboard key is held."""

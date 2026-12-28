@@ -115,6 +115,24 @@ def test_import_file(ui: Ui, dialogs: Dialogs, tmp_path: Path) -> None:
     assert ui.page.store.read(FlipperFilePath("subghz", "Gate.sub")) == GATE
 
 
+@pytest.mark.parametrize(
+    ("file_name", "proposed"),
+    [
+        ("SubGHz-2026_12_26-12_00.sub", "SubGHz-2026_12_26-12_00"),
+        ("Gate v1.2+left.sub", "Gate v1.2+left"),
+        ("Tür links: 2.sub", "Tur links 2"),  # the Flipper and Windows can't store these characters
+    ],
+)
+def test_import_keeps_the_name_of_the_file(ui: Ui, tmp_path: Path, file_name: str, proposed: str) -> None:
+    file = tmp_path / file_name
+    file.write_bytes(GATE)
+    ui.page.import_files([file])
+    dialog = add_dialog(ui)
+    assert dialog.name.text() == proposed
+    click(dialog.save_button)
+    assert ui.page.store.read(FlipperFilePath("subghz", f"{proposed}.sub")) == GATE
+
+
 def test_import_rejects_other_files(ui: Ui, dialogs: Dialogs, tmp_path: Path) -> None:
     file = tmp_path / "notes.txt"
     file.write_text("hello")
@@ -138,11 +156,29 @@ def test_open_link_dialog(ui: Ui) -> None:
 
 
 @pytest.mark.parametrize(
+    "link",
+    [
+        "https://lab.flipper.net/?url=https://example.com/fw.tgz&channel=dev&version=1",
+        "https://my.flipp.dev/?url=https://example.com/fw.tgz",
+    ],
+)
+def test_a_firmware_link_is_an_unknown_link(ui: Ui, link: str) -> None:
+    assert not ui.page.open_link(link)
+    assert ui.page.dialog is None
+    click(ui.page.home.link_button)
+    dialog = ui.page.dialog
+    assert isinstance(dialog, OpenLinkDialog)
+    dialog.text.setText(link)
+    click(dialog.open_button)
+    assert dialog.isVisible() and dialog.message.text() == "bFlipper can't open this link or file."
+    assert ui.actions == []
+
+
+@pytest.mark.parametrize(
     ("link", "kind"),
     [
         ("https://flpr.app/o/mfkey32", deeplink.OpenMfKey32),
         ("https://flpr.app/o/update", deeplink.OpenUpdate),
-        ("https://lab.flipper.net/?url=https://example.com/fw.tgz&channel=dev&version=1", deeplink.WebUpdate),
         ("https://lab.flipper.net/apps/snake_game", deeplink.OpenApp),
     ],
 )

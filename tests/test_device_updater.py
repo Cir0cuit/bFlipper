@@ -6,6 +6,7 @@ import hashlib
 import io
 import tarfile
 import threading
+import zlib
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -15,13 +16,15 @@ import pytest
 
 from bflipper.core import updater
 from bflipper.core.cloud.firmware import Channel, DistributionFile, FirmwareVersion
-from bflipper.core.cloud.regions import REGION_FILE, Band, RegionChoice, RegionSource, decode_region
+from bflipper.core.cloud.regions import REGION_FILE, Band, RegionChoice, RegionSource, decode_region, encode_region
 from bflipper.core.device_service import Battery, DeviceInfo
 from bflipper.core.updater import FailureReason, Stage, UpdateError, UpdatePackage
 from bflipper.core.worker import JobContext
 from bflipper.flipper.device import FlipperDevice
-from bflipper.flipper.errors import FlipperCancelled, RpcError
+from bflipper.flipper.errors import FlipperCancelled, FlipperDisconnected, FlipperError, FlipperTimeout, RpcError
 from bflipper.flipper.proto import flipper_pb2
+from bflipper.flipper.testing.fake_flipper import FakeFlipper
+from bflipper.flipper.testing.firmware import FirmwareProfile
 
 PACKAGE_FILES = {
     "update.fuf": b"Filetype: Flipper firmware upgrade configuration\nVersion: 2\nInfo: test\n",
@@ -69,7 +72,7 @@ def client_for(responses: list[httpx.Response]) -> tuple[httpx.Client, list[str]
 
 @pytest.fixture
 def device(fake: Any) -> Iterator[FlipperDevice]:
-    dev = FlipperDevice.open("fake", serial_factory=lambda _port: fake, stream_screen=False)
+    dev = FlipperDevice.open("fake", serial_factory=fake.open_port, stream_screen=False)
     try:
         yield dev
     finally:
@@ -119,13 +122,14 @@ def test_download_gives_up_on_wrong_hash(tmp_path: Path) -> None:
     assert not (tmp_path / "a.tgz").exists() and not (tmp_path / "a.tgz.part").exists()
 
 
-def test_download_without_hash_and_cancel(tmp_path: Path) -> None:
-    client, _ = client_for([httpx.Response(200, content=TGZ)])
-    assert updater.download(client, DistributionFile(URL), tmp_path / "a.tgz").read_bytes() == TGZ
+def test_download_cancel(tmp_path: Path) -> None:
+    client, seen = client_for([httpx.Response(200, content=TGZ)])
+    file = DistributionFile(URL, hashlib.sha256(TGZ).hexdigest())
     cancel = threading.Event()
     cancel.set()
     with pytest.raises(FlipperCancelled):
-        updater.download(client, DistributionFile(URL), tmp_path / "b.tgz", cancel=cancel)
+        updater.download(client, file, tmp_path / "a.tgz", cancel=cancel)
+    assert seen == [] and not (tmp_path / "a.tgz").exists()
 
 
 def test_prepare_honours_cancel_with_a_cached_archive_and_while_unpacking(
@@ -321,17 +325,41 @@ def test_install_aborts_when_the_flipper_refuses(
     assert fake.reboots == []
 
 
-def test_install_reports_full_internal_storage(
-    device: FlipperDevice, fake: Any, package: UpdatePackage, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("code", "reason", "text"),
+    [  # update_operation.h: UpdatePrepareResult; system.proto has other names from 7 on
+        (5, FailureReason.REFUSED, "loader is damaged"),
+        (7, FailureReason.REFUSED, "SD card may be damaged"),
+        (8, FailureReason.REFUSED, "for other hardware"),
+        (9, FailureReason.REFUSED, "too old"),
+        (10, FailureReason.INTERNAL_STORAGE_FULL, "not enough free space on the Flipper's SD card"),
+        (11, FailureReason.REFUSED, "unknown error"),
+        (99, FailureReason.REFUSED, "unknown error"),
+    ],
+)
+def test_install_says_why_the_flipper_refused(
+    device: FlipperDevice, fake: Any, package: UpdatePackage, code: int, reason: FailureReason, text: str
 ) -> None:
-    def full(path: str) -> None:
-        raise RpcError(flipper_pb2.ERROR_INVALID_PARAMETERS, f"update {path} refused: IntFull (9)")
-
-    monkeypatch.setattr(device, "update", full)
-    with pytest.raises(UpdateError) as info:
+    fake.update_result = code
+    with pytest.raises(UpdateError, match=text) as info:
         updater.install(device, ctx(), package, region=None, confirm=True)
-    assert info.value.reason is FailureReason.INTERNAL_STORAGE_FULL
+    assert info.value.reason is reason
+    assert "/ext/" not in str(info.value) or code == 99
     assert fake.reboots == []
+
+
+def test_install_on_a_full_card(any_firmware: FirmwareProfile, package: UpdatePackage) -> None:
+    fake = FakeFlipper(firmware=any_firmware)
+    device = FlipperDevice.open("fake", serial_factory=fake.open_port, stream_screen=False)
+    try:
+        updater._upload(device, ctx(), package, updater._files_to_copy(device, ctx(), package))
+        fake.card_size = sum(len(data or b"") for data in fake.fs.values()) + 1024
+        with pytest.raises(UpdateError) as info:
+            updater.install(device, ctx(), package, region=None, confirm=True)
+        assert info.value.reason is FailureReason.INTERNAL_STORAGE_FULL
+    finally:
+        device.close()
+        fake.shutdown()
 
 
 def test_install_aborts_on_upload_error(
@@ -363,3 +391,161 @@ def test_install_cancel(device: FlipperDevice, fake: Any, package: UpdatePackage
         updater.install(device, ctx(cancel=cancel), package, region=None, confirm=True)
     assert not any(m.WhichOneof("content") == "system_update_request" for m in fake.rpc_requests)
     assert fake.reboots == []
+
+
+# ------------------------------------------------------------------ region data, space and old packages
+
+
+OFFLINE = "Cannot reach the region server."
+
+
+def test_without_the_region_server_the_flipper_keeps_its_region(
+    device: FlipperDevice, fake: Any, package: UpdatePackage
+) -> None:
+    fake.fs[REGION_FILE] = encode_region(REGION.code, REGION.bands)
+    notes = updater.install(device, ctx(), package, region=None, region_problem=OFFLINE, confirm=True)
+    assert notes == ("Region data was not refreshed.",)
+    assert decode_region(fake.fs[REGION_FILE])[0] == "NL" and len(fake.reboots) == 1
+
+
+def test_without_the_region_server_and_region_data_the_update_is_refused(
+    device: FlipperDevice, fake: Any, package: UpdatePackage
+) -> None:
+    with pytest.raises(UpdateError, match=OFFLINE) as info:
+        updater.install(device, ctx(), package, region=None, region_problem=OFFLINE, confirm=True)
+    assert info.value.reason is FailureReason.REGION
+    assert package.remote_dir not in fake.fs and fake.reboots == []
+
+
+def _writes(fake: Any) -> list[str]:
+    requests = [m for m in fake.rpc_requests if m.WhichOneof("content") == "storage_write_request"]
+    return [m.storage_write_request.path for m in requests]
+
+
+def test_an_update_that_does_not_fit_is_refused_before_anything_is_written(
+    device: FlipperDevice, fake: Any, package: UpdatePackage
+) -> None:
+    fake.card_size = 1024 * 1024
+    with pytest.raises(UpdateError) as info:
+        updater.install(device, ctx(), package, region=REGION, confirm=True)
+    assert info.value.reason is FailureReason.SD_CARD_FULL
+    assert str(info.value).startswith("Not enough space on the SD card: the update needs 1.0 MB, and ")
+    assert str(info.value).endswith(" MB is free.")
+    assert _writes(fake) == [] and package.remote_dir not in fake.fs and fake.reboots == []
+
+
+def test_files_that_are_replaced_count_as_free_space(device: FlipperDevice, fake: Any, package: UpdatePackage) -> None:
+    big = b"x" * 300_000
+    fake.fs["/ext/update"] = None
+    fake.fs[package.remote_dir] = None
+    fake.fs[f"{package.remote_dir}/firmware.dfu"] = big
+    fake.card_size = updater.SPARE_BYTES + len(big) + package.total_bytes  # fits only over the old file
+    updater.install(device, ctx(), package, region=None, confirm=True)
+    assert len(fake.reboots) == 1
+
+
+def _old_package(fake: Any, name: str, size: int = 700_000) -> None:
+    folder = f"/ext/update/{name}"
+    fake.fs["/ext/update"] = fake.fs[folder] = None
+    fake.fs[f"{folder}/update.fuf"] = b"Filetype: x\n"
+    fake.fs[f"{folder}/resources.tar.gz"] = b"r" * size
+
+
+def test_packages_of_earlier_updates_are_deleted(device: FlipperDevice, fake: Any, package: UpdatePackage) -> None:
+    _old_package(fake, "f7-update-1.4.2")
+    _old_package(fake, "f7-update-1.4.3")
+    fake.fs["/ext/update/notes"] = None
+    fake.fs["/ext/update/notes/readme.txt"] = b"mine"
+    fake.fs["/ext/update/loose.tgz"] = b"mine"
+    fake.fs[package.remote_dir] = None
+    fake.fs[f"{package.remote_dir}/firmware.dfu"] = PACKAGE_FILES["firmware.dfu"]
+    # The old packages have to go first: the new one does not fit beside them.
+    fake.card_size = updater.SPARE_BYTES + 1_000_000
+    notes = updater.install(device, ctx(), package, region=None, confirm=True)
+    assert notes == ("2 older update packages were deleted from the SD card (1.3 MB).",)
+    left = {path for path in fake.fs if path.startswith("/ext/update/")}
+    assert left == {
+        "/ext/update/notes",
+        "/ext/update/notes/readme.txt",
+        "/ext/update/loose.tgz",
+        package.remote_dir,
+        *(f"{package.remote_dir}/{name}" for name in PACKAGE_FILES),
+    }
+    assert f"{package.remote_dir}/firmware.dfu" not in _writes(fake)  # it was there already
+
+
+def test_a_package_the_flipper_is_about_to_install_stays(
+    device: FlipperDevice, fake: Any, package: UpdatePackage
+) -> None:
+    _old_package(fake, "f7-update-1.5.0", 10)
+    fake.fs["/ext/.fupdate"] = b"/ext/update/f7-update-1.5.0/update.fuf"
+    assert updater.install(device, ctx(), package, region=None, confirm=True) == ()
+    assert "/ext/update/f7-update-1.5.0/update.fuf" in fake.fs
+
+
+def test_an_accepted_update_is_pending_until_the_restart(device: FlipperDevice, fake: Any) -> None:
+    assert not updater.update_pending(device)
+    fake.fs["/ext/.fupdate"] = b"/ext/update/f7-update-1.5.0/update.fuf"
+    assert updater.update_pending(device)
+
+
+def test_a_failed_cleanup_does_not_stop_the_update(
+    device: FlipperDevice, fake: Any, package: UpdatePackage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _old_package(fake, "f7-update-1.4.2", 10)
+
+    def denied(_path: str, **_kw: Any) -> None:
+        raise RpcError(flipper_pb2.ERROR_STORAGE_DENIED)
+
+    monkeypatch.setattr(device, "storage_delete", denied)
+    assert updater.install(device, ctx(), package, region=None, confirm=True) == ()
+    assert "/ext/update/f7-update-1.4.2/update.fuf" in fake.fs and len(fake.reboots) == 1
+
+
+def test_a_failed_restart_says_that_the_update_is_ready(
+    device: FlipperDevice, fake: Any, package: UpdatePackage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(_mode: str) -> None:
+        raise FlipperError("write failed")
+
+    monkeypatch.setattr(device, "reboot", broken)
+    with pytest.raises(UpdateError, match="accepted the update but did not restart") as info:
+        updater.install(device, ctx(), package, region=None, confirm=True)
+    assert info.value.reason is FailureReason.REBOOT
+
+
+@pytest.mark.parametrize("error", [FlipperDisconnected("cable"), FlipperTimeout("no answer")])
+def test_no_answer_about_the_update_is_no_refusal(
+    device: FlipperDevice, package: UpdatePackage, monkeypatch: pytest.MonkeyPatch, error: FlipperError
+) -> None:
+    """The Flipper records the update before it answers, so it may be ready to install it."""
+
+    def broken(_path: str) -> None:
+        raise error
+
+    monkeypatch.setattr(device, "update", broken)
+    with pytest.raises(UpdateError, match="It may install it at its next restart") as info:
+        updater.install(device, ctx(), package, region=None, confirm=True)
+    assert info.value.reason is FailureReason.NO_ANSWER
+
+
+def test_install_on_every_firmware(any_firmware: FirmwareProfile, tmp_path: Path) -> None:
+    """The real checks of ``update_operation_prepare()`` accept the copied package."""
+    loader = b"\x00\x20" * 600
+    crc = " ".join(f"{b:02X}" for b in zlib.crc32(loader).to_bytes(4, "little"))
+    manifest = (
+        "Filetype: Flipper firmware upgrade configuration\nVersion: 2\nInfo: new\nTarget: 7\n"
+        f"Loader: updater.bin\nLoader CRC: {crc}\nFirmware: firmware.dfu\n"
+    )
+    archive = tmp_path / "pkg.tgz"
+    archive.write_bytes(make_tgz({"update.fuf": manifest.encode(), "updater.bin": loader, "firmware.dfu": b"F" * 900}))
+    package = updater.unpack(archive, tmp_path / "unpacked")
+    fake = FakeFlipper(firmware=any_firmware)
+    device = FlipperDevice.open("fake", serial_factory=fake.open_port, stream_screen=False)
+    try:
+        updater.install(device, ctx(), package, region=REGION, confirm=True)
+    finally:
+        device.close()
+        fake.shutdown()
+    assert fake.armed_update == package.manifest_path and not fake.crashes
+    assert decode_region(fake.fs[REGION_FILE])[0] == "NL"

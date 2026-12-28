@@ -40,13 +40,14 @@ whatever `QT_QPA_PLATFORM` is set to in your shell.
 Work on the `dev` branch. A push to `dev` and every pull request start the CI workflow
 (`.github/workflows/ci.yml`), unless they change only documentation. A push to `main` starts no run: `main` only moves forward to a
 commit that `dev` already has ("Releasing", step 5), and a second run would test that commit
-again. The workflow has these jobs:
+again. "Run workflow" on the Actions page starts it by hand for any other branch. The workflow
+has these jobs:
 
 - `test` runs the tests on Ubuntu and Windows with Python 3.11, 3.12 and 3.13. A macOS row
-  with Python 3.13 reports its result and does not block. The `plan` job chooses these rows
-  (fewer in a private fork, see "Private forks"). Each row ends its log with the tests that
-  failed and the tests it skipped, with the reason for every skip: tests written for one
-  system are skipped on the others.
+  with Python 3.13 reports its result and does not block. Ubuntu on ARM64 has one row, with
+  Python 3.13. The `plan` job chooses these rows (fewer in a private fork, see "Private
+  forks"). Each row ends its log with the tests that failed and the tests it skipped, with
+  the reason for every skip: tests written for one system are skipped on the others.
 - `lint` runs ruff, mypy and `python scripts/build_icons.py --check` with the Python of the
   release builds.
 - `guard` starts bFlipper on Python 3.10 and 3.14 and expects the refusal described under
@@ -131,8 +132,8 @@ metadata allows that Python. Release builds bring Python 3.13 and are never refu
 ## Release builds
 
 A release build is a PyInstaller folder that carries its own Python and Qt. It is wrapped as
-a Windows installer and a portable ZIP, a Linux AppImage and two macOS disk images. Code that
-is fine from source can fail there, so:
+a Windows installer and a portable ZIP, two Linux AppImages (x86_64 and ARM64) and two macOS
+disk images. Code that is fine from source can fail there, so:
 
 - Ask `bflipper.core.runtime.install_kind()` what kind of copy runs. Do not test `sys.frozen`
   yourself.
@@ -157,7 +158,9 @@ The spec file stops on any Python other than 3.13. A release build (the workflow
 `BFLIPPER_RELEASE_BUILD=1`) needs exactly the version in `.python-version`.
 
 On Linux, PyInstaller copies the system libraries that Qt loads from the build machine, so
-the AppImage is built on Ubuntu 22.04, the oldest supported system. Three rules decide what
+the AppImage is built on the oldest supported system: Ubuntu 22.04 for x86_64, and Ubuntu 24.04
+for ARM64, because the PySide6 wheels for ARM64 are built there and tagged for its glibc
+(`test_arm64_image_takes_the_pyside6_wheel` fails when that changes). Three rules decide what
 stays in the folder, and `build-appimage.sh` stops when one is broken:
 
 - The xcb-util libraries and libxkbcommon-x11 must be in it: Qt needs them to open an X11
@@ -166,13 +169,19 @@ stays in the folder, and `build-appimage.sh` stops when one is broken:
 - The libraries every desktop has in its own version must not be in it: the C++ runtime,
   glib, fontconfig, FreeType, zlib, expat, X11 and D-Bus. GTK 3 must not be in it either.
   The spec file takes them out (`packaging/host_libraries.py`), with every system library
-  that only they needed. A copy from Ubuntu 22.04 would be loaded before the desktop's own,
-  and the OpenGL drivers and GTK of a newer distribution do not work with it. PyInstaller
+  that only they needed. A copy from the build machine would be loaded before the desktop's
+  own, and the OpenGL drivers and GTK of a newer distribution do not work with it. PyInstaller
   itself never copies OpenGL or the Wayland client libraries.
 - The Qt plugins that fit bFlipper into a desktop must be in it. They come with PySide6, so
   the build machine needs nothing for them: the GTK theme plugin (`libqgtk3.so`), the portal
   theme plugin, the Wayland shell and window frame plugins, the OpenGL plugins for X11, the
   compose key and IBus input plugins and the OpenSSL plugin.
+
+The script also reads what every file in the folder asks of the system. The newest glibc symbol
+version among them goes into `AppRun`, which says "This bFlipper needs glibc 2.38 or newer" on an
+older system instead of leaving the user with an error of the loader, and which knows a 32-bit
+system as well. On ARM64 the build stops when a library is aligned to less than 16 KiB: such a
+file does not load on Raspberry Pi 5 and Apple silicon, whose kernels use pages of that size.
 
 On GNOME, Xfce, Cinnamon, MATE and the other GTK desktops Qt picks the GTK theme plugin by
 itself: it loads the GTK 3 of the desktop and gives bFlipper the desktop's file dialogs. No
@@ -186,15 +195,16 @@ with a theme it has built in and its own file dialogs. `QT_QPA_PLATFORMTHEME` co
 names `gtk3` or `xdgdesktopportal`, the two theme plugins in the AppImage; no other theme can
 be loaded.
 
-The workflow starts the AppImage on two more systems. An Ubuntu 22.04 container has an X
-server, the libraries of the second rule and nothing else of Qt's needs: the AppImage must
-open an X11 window with what it carries. The container says it is a GNOME desktop and has no
-GTK: the self-test must pass and report no theme plugin. A container with the current Fedora
-has GTK 3 and shows that the AppImage fits newer libraries: the self-test must report
-`libqgtk3.so` as the loaded theme plugin and print no loader or fontconfig error, and Fedora's
-OpenGL drivers, its GTK and the theme plugin must find every symbol next to the libraries in
-the AppImage. Add a library to `HOST_LIBRARIES` only when every desktop has it, or when
-nothing but Qt's GTK theme plugin asks for it.
+The workflow starts each AppImage on three more systems. A container with the Ubuntu it was
+built on has an X server, the libraries of the second rule and nothing else of Qt's needs: the
+AppImage must open an X11 window with what it carries. The container says it is a GNOME desktop
+and has no GTK: the self-test must pass and report no theme plugin. A container with the
+current Fedora has GTK 3 and shows that the AppImage fits newer libraries: the self-test must
+report `libqgtk3.so` as the loaded theme plugin and print no loader or fontconfig error, and
+Fedora's OpenGL drivers, its GTK and the theme plugin must find every symbol next to the
+libraries in the AppImage. A Debian container older than the AppImage allows (11 for x86_64, 12
+for ARM64) must get the message about glibc. Add a library to `HOST_LIBRARIES` only when every
+desktop has it, or when nothing but Qt's GTK theme plugin asks for it.
 
 `packaging/smoke_test.py` starts a build with `--self-test` and compares the report with the
 checkout. Its `installer` mode installs, updates and uninstalls for real, so it refuses to run
@@ -235,7 +245,7 @@ on a computer where bFlipper is installed or running. It is meant for the build 
 
    The workflow checks that the tag equals `v` plus `__version__`, that the commit is on
    `main` and that the version is above every published one. It runs the tests, builds the
-   five files, starts each of them, and creates the release with the files and
+   six files, starts each of them, and creates the release with the files and
    `SHA256SUMS.txt`. Do not create the release on the GitHub page first: the newest release
    would have no files for as long as the build takes.
 8. For a release that changes the updater, the installer or `core/runtime.py`: before step 7,
@@ -251,13 +261,14 @@ on a computer where bFlipper is installed or running. It is meant for the build 
 ### Private forks
 
 Both workflows read `github.event.repository.private` at every run. In a private repository
-GitHub's runners count against a monthly allowance, and a minute on macOS takes about ten
-times as much of it as a minute on Linux, a minute on Windows almost twice as much. There CI
-runs the tests on Linux with every supported Python and on Windows with Python 3.13 only, and
-the Release workflow starts no macOS runner: it builds the Windows installer, the portable ZIP
-and the AppImage, and a release has these three files and `SHA256SUMS.txt`. A copy of
-bFlipper on a Mac does not offer such a release by itself; after "Check for updates" it says
-"This release has no download for this computer. See the release page."
+GitHub's runners count against a monthly allowance, and a minute on macOS takes about ten times
+as much of it as a minute on Linux, a minute on Windows almost twice as much. There CI runs the
+tests on Linux with every supported Python (on ARM64, where a minute costs no more than on
+x86_64, with Python 3.13) and on Windows with Python 3.13 only, and the Release workflow starts
+no macOS runner: it builds the Windows installer, the portable ZIP and the two AppImages, and a
+release has these four files and `SHA256SUMS.txt`. A copy of bFlipper on a Mac does not offer
+such a release by itself; after "Check for updates" it says "This release has no download for
+this computer. See the release page."
 
 A copy of bFlipper asks the repository named by `REPO` in `src/bflipper/core/selfupdate.py`
 for updates, and a private repository answers it with 404. A copy with a GitHub token in the
@@ -287,10 +298,10 @@ that the token is mistyped or has expired.
   and checked them. A fix gets a new version number.
 - To withdraw a release, mark it as a pre-release. GitHub's "latest release" is then the one
   before it. Do not delete it.
-- Shipped copies depend on these, so they never change: the five file names
+- Shipped copies depend on these, so they never change: the six file names
   (`bFlipper-<version>-windows-setup.exe`, `-windows-portable.zip`, `-x86_64.AppImage`,
-  `-macos-arm64.dmg`, `-macos-x86_64.dmg`) and `SHA256SUMS.txt`; the installer switches
-  `/RELAUNCH` and `/WAITAPP`; the options `--quit`, `--after-update` and `--self-test`; the
-  report keys `ok`, `problems`, `version`, `frozen`, `python`, `pyside6` and `resources`; the
-  repository address `Cir0cuit/bFlipper`, which every copy asks for updates.
+  `-aarch64.AppImage`, `-macos-arm64.dmg`, `-macos-x86_64.dmg`) and `SHA256SUMS.txt`; the
+  installer switches `/RELAUNCH` and `/WAITAPP`; the options `--quit`, `--after-update` and
+  `--self-test`; the report keys `ok`, `problems`, `version`, `frozen`, `python`, `pyside6`
+  and `resources`; the repository address `Cir0cuit/bFlipper`, which every copy asks for updates.
 - Commit messages, tag messages and release notes describe the change and nothing else.

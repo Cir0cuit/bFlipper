@@ -12,14 +12,12 @@ link                                                       action
 ``flipperkey:?<url-encoded flpr.app link>``                as the decoded link
 ``https://flpr.app/o/mfkey32``                             :class:`OpenMfKey32`
 ``https://flpr.app/o/update``                              :class:`OpenUpdate`
-``https://lab.flipper.net/?url=<tgz>&channel=&version=``   :class:`WebUpdate`
 ``https://lab.flipper.net/apps/<id>``                      :class:`OpenApp`
 a local ``.sub .rfid .nfc .ir .ibtn`` file                 :class:`ImportKeyFile`
 =========================================================  ==============================
 
-``dev.flpr.app`` and ``my.flipp.dev`` are accepted like the Android app does. Parsing never
-starts anything: the UI shows the action and the user confirms it (a :class:`WebUpdate` in
-particular has no checksum).
+``dev.flpr.app`` is accepted like the Android app does. Parsing never starts anything: the UI
+shows the action and the user confirms it.
 
 Differences from the Android app, all deliberate: the ``/s`` fragment is URL-decoded once
 (Android decodes it twice, which breaks values containing ``%`` or ``+``), and a key file opened
@@ -30,7 +28,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, unquote_plus, urlsplit
+from urllib.parse import unquote, unquote_plus, urlsplit
 
 from bflipper.core.keys.fff import Pairs, serialize_fff
 from bflipper.core.keys.types import FlipperFilePath, KeyType
@@ -43,12 +41,10 @@ __all__ = [
     "OpenUpdate",
     "SaveKey",
     "SaveSharedKey",
-    "WebUpdate",
     "parse",
 ]
 
 _SHARE_HOSTS = ("flpr.app", "dev.flpr.app")
-_UPDATER_HOSTS = ("lab.flipper.net", "my.flipp.dev")
 _APP_HOST = "lab.flipper.net"
 _FLIPPERKEY = "flipperkey"
 
@@ -81,14 +77,6 @@ class OpenUpdate:
 
 
 @dataclass(frozen=True)
-class WebUpdate:
-    """Offer a firmware update from a URL (no checksum). ``name`` is ``"<channel> <version>"``."""
-
-    url: str
-    name: str
-
-
-@dataclass(frozen=True)
 class OpenApp:
     """Open an app of the catalog by its id or alias."""
 
@@ -102,7 +90,7 @@ class ImportKeyFile:
     file: Path
 
 
-DeepLinkAction = SaveKey | SaveSharedKey | OpenMfKey32 | OpenUpdate | WebUpdate | OpenApp | ImportKeyFile
+DeepLinkAction = SaveKey | SaveSharedKey | OpenMfKey32 | OpenUpdate | OpenApp | ImportKeyFile
 
 
 def _decode_fragment(fragment: str) -> Pairs:
@@ -178,13 +166,6 @@ def _parse_url(text: str) -> DeepLinkAction | None:
         if segments == ["o", "update"]:
             return OpenUpdate()
         return None
-    if host in _UPDATER_HOSTS:
-        query = parse_qs(parts.query)
-        url = (query.get("url") or [""])[0]
-        if url:
-            channel = (query.get("channel") or [""])[0]
-            version = (query.get("version") or [""])[0]
-            return WebUpdate(url, f"{channel} {version}")
     if host == _APP_HOST and len(segments) == 2 and segments[0] == "apps" and segments[1]:
         return OpenApp(segments[1])
     return None

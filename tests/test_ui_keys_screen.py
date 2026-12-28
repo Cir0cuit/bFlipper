@@ -92,6 +92,44 @@ def test_edit_name_and_note(ui: Ui) -> None:
     assert "Gate2" in [e.key.path.stem for e in ui.page.home.lists["all"].entries()]
 
 
+LONG_NAMES = [
+    "SubGHz-2026_12_26-12_00",  # the Flipper's own name with "Detailed filename" on
+    "SubGHz-2026_12_26-12_05",
+    "Gate v1.2+remote=left_side_of_house",
+]
+
+
+def test_a_note_does_not_rename_a_key_with_a_long_name(ui: Ui) -> None:
+    store = ui.page.store
+    paths = [FlipperFilePath("subghz", f"{name}.sub") for name in LONG_NAMES]
+    for path in paths:
+        store.add_key(path, b"Protocol: Princeton\n")
+    for path in paths:
+        screen = open_key(ui, path)
+        click(screen.edit_button)
+        dialog = edit_dialog(screen)
+        assert dialog.name.text() == path.stem
+        dialog.note.setPlainText("Back gate")
+        click(dialog.save_button)
+        assert ui.key(path).note == "Back gate"
+    assert sorted(key.path for key in store.list_keys()) == sorted(paths)
+
+
+def test_editing_a_long_name_keeps_the_rest_of_it(ui: Ui) -> None:
+    path = FlipperFilePath("infrared", "Samsung_BN59+01315A.v2_LivingRoom.ir")
+    ui.page.store.add_key(path, b"name: Power\n")
+    screen = open_key(ui, path)
+    click(screen.edit_button)
+    dialog = edit_dialog(screen)
+    dialog.name.setCursorPosition(0)
+    QTest.keyClick(dialog.name, Qt.Key.Key_Delete)
+    QTest.keyClicks(dialog.name, "*s")
+    assert dialog.name.text() == "samsung_BN59+01315A.v2_LivingRoom"
+    assert "up to 33 characters" in dialog.hint.text()
+    click(dialog.save_button)
+    assert ui.page.store.get(path.with_stem("samsung_BN59+01315A.v2_LivingRoom")) is not None
+
+
 def test_edit_name_collision_keeps_dialog_open(ui: Ui) -> None:
     store = ui.page.store
     store.add_key(GARAGE, b"Protocol: Princeton\n")
@@ -397,17 +435,28 @@ def test_infrared_buttons_tap_and_hold(ui: Ui, fake: Any, dialogs: Dialogs) -> N
     assert [b.text() for b in buttons] == ["Power"]
     assert screen.grid.isEnabled()
     click(buttons[0])
-    wait_until(lambda: "app_exit_request" in app_requests(fake) and not ui.page.session.busy)
+    wait_until(lambda: "app_button_press_release_request" in app_requests(fake) and not ui.page.session.busy)
     assert dialogs.titles("transmit") == ["Infrared"]
     sent = app_requests(fake)
-    assert "app_button_press_release_request" in sent
     assert "app_button_release_request" not in sent  # critic X1
+    assert "app_exit_request" not in sent  # the app waits for the next signal
     fake.rpc_requests.clear()
     QTest.mousePress(buttons[0], Qt.MouseButton.LeftButton)
     wait_until(lambda: "app_button_press_request" in app_requests(fake))
     QTest.mouseRelease(buttons[0], Qt.MouseButton.LeftButton)
-    wait_until(lambda: "app_exit_request" in app_requests(fake) and not ui.page.session.busy)
-    assert app_requests(fake)[-2:] == ["app_button_release_request", "app_exit_request"]
+    wait_until(lambda: "app_button_release_request" in app_requests(fake) and not ui.page.session.busy)
+    assert app_requests(fake) == ["app_button_press_request", "app_button_release_request"]
+    ui.page.show_home()  # leaving the screen closes the app
+    wait_until(lambda: "app_exit_request" in app_requests(fake))
+
+
+def test_the_infrared_app_is_closed_after_a_while(ui: Ui, fake: Any, dialogs: Dialogs) -> None:
+    ui.page.session._idle_app._timer.setInterval(300)
+    ui.connect()
+    screen = open_key(ui, TV)
+    click(screen.grid.buttons[0])
+    wait_until(lambda: "app_exit_request" in app_requests(fake))
+    wait_until(lambda: fake.running_app is None)
 
 
 def test_infrared_layout_file_is_used(ui: Ui) -> None:
@@ -490,3 +539,24 @@ def test_upload_failure_offers_retry(ui: Ui, monkeypatch: pytest.MonkeyPatch) ->
     wait_until(lambda: dialog.error.isVisible())
     assert dialog.error.title.text() == "Can't connect to the server" and not dialog.error.retry_button.isVisible()
     assert dialog.link_button.text() == "Retry" and dialog.link_button.isEnabled()
+
+
+def test_a_download_cancelled_over_usb_ends_the_emulation(ui: Ui, fake: Any) -> None:
+    """The cancel starts a new RPC session: the Flipper closes the app, and the button says so."""
+    fake.fs["/ext/nfc/Card.nfc"] = NFC_CARD
+    fake.fs["/ext/big.bin"] = b"x" * 2**20
+    ui.connect()
+    ui.page.open_key(ui.key(CARD))
+    button = ui.page.key_screen.emulate.button
+    click(button)
+    wait_until(lambda: fake.running_app is not None and not ui.page.session.busy)
+    ended: list[BaseException] = []
+    job = ui.ctx.controller.submit(
+        lambda device, _ctx: device.storage_read("/ext/big.bin", progress=lambda _done, _total: job.cancel()),
+        on_error=ended.append,
+    )
+    wait_until(lambda: ended and button.text() == "Emulate")
+    assert fake.running_app is None and ui.ctx.controller.status.is_connected
+    click(button)
+    wait_until(lambda: fake.running_app is not None and not ui.page.session.busy)
+    assert button.text() == "Emulating… Click to stop"

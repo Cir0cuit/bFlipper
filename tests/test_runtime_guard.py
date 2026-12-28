@@ -3,6 +3,9 @@
 Background: importing PySide6 6.12.0 breaks the lazy imports of Python 3.15 (PYSIDE-3471), and
 asyncio's default executor with them, which is how Bluetooth pairing stopped working. The
 first test is that failure itself; the others hold the guard in place.
+
+PySide6 6.12.0 has a second fault, on Python 3.11 only: its calls hand out ``None`` and ``True``
+without counting the reference, and the interpreter ends the process when a count reaches zero.
 """
 
 from __future__ import annotations
@@ -14,6 +17,7 @@ import subprocess
 import sys
 import textwrap
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -68,6 +72,62 @@ def test_lazy_imports_work_here() -> None:
     import PySide6.QtCore  # noqa: F401 - the probe is about an interpreter with PySide6 loaded
 
     assert runtime.lazy_imports_broken() is False
+
+
+REFERENCES = """
+import sys
+from PySide6.QtCore import QObject, QTimer
+
+timer = QTimer()
+none, true = sys.getrefcount(None), sys.getrefcount(True)
+for _ in range(1000):
+    timer.setInterval(5)  # returns None
+    timer.objectNameChanged.emit("")  # returns True
+print(max(none - sys.getrefcount(None), true - sys.getrefcount(True)) < 100)
+"""
+
+
+def test_qt_calls_do_not_use_up_none_and_true() -> None:
+    """With PySide6 6.12.0 on Python 3.11 every one of these calls took one reference away.
+
+    The window then ended with "none_dealloc: deallocating None" after some 200 page changes, and
+    this test suite with "bool_dealloc" when it was over.
+    """
+    done = run_python(REFERENCES)
+    assert done.stdout.strip() == "True", done.stdout + done.stderr
+
+
+def test_the_start_up_check_for_lost_references(monkeypatch: pytest.MonkeyPatch) -> None:
+    from PySide6 import QtCore
+
+    assert runtime.pyside_loses_references() is False  # what is installed here
+
+    counts = iter(range(5000, 0, -100))
+    python = SimpleNamespace(
+        version_info=(3, 11, 9, "final", 0),
+        modules={QtCore.__name__: QtCore},
+        getrefcount=lambda _of: next(counts),
+    )
+    monkeypatch.setattr(runtime, "sys", python)
+    assert runtime.pyside_loses_references() is True
+    python.getrefcount = lambda _of: 5000
+    assert runtime.pyside_loses_references() is False
+    python.getrefcount = lambda _of: pytest.fail("nothing to check")
+    python.modules = {}  # the command line runs without Qt
+    assert runtime.pyside_loses_references() is False
+
+
+def test_the_window_does_not_start_with_a_pyside_that_loses_references(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from bflipper import app
+
+    monkeypatch.setattr(app.runtime, "pyside_loses_references", lambda: True)
+    monkeypatch.setattr(app, "setup_logging", lambda: None)
+    monkeypatch.setattr(app, "QApplication", lambda _argv: pytest.fail("the window starts"))
+    assert app.main(["bflipper"]) == 2
+    said = capsys.readouterr().err
+    assert "uv sync --locked" in said and "PySide6" in said
 
 
 # ------------------------------------------------------------------------------------------ problem()

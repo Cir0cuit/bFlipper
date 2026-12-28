@@ -16,6 +16,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -29,6 +30,7 @@ from typing import Any
 import pytest
 from helpers import HAS_BASH, run_step
 
+from bflipper import __main__ as entry_module
 from bflipper.core import linkhandler, runtime, selfapply
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -187,6 +189,19 @@ def test_build_info_names_every_tested_package() -> None:
         assert key in text, key
 
 
+def test_the_command_line_of_a_build_does_not_load_qt() -> None:
+    """PyInstaller's start-up script for PySide6 imports QtCore, before bFlipper's own code runs."""
+    programs = {}
+    for call in ast.walk(ast.parse(spec())):
+        if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "EXE":
+            name = next(ast.literal_eval(item.value) for item in call.keywords if item.arg == "name")
+            programs[name] = ast.unparse(call.args[1])
+    assert programs == {
+        "bFlipper": "a.scripts",
+        "bflipper-cli": "[script for script in a.scripts if script[0] != 'pyi_rth_pyside6']",
+    }
+
+
 def test_spec_starts_at_the_entry_module_without_a_console() -> None:
     text = spec()
     assert '[str(SRC / "bflipper" / "__main__.py")]' in text
@@ -194,6 +209,24 @@ def test_spec_starts_at_the_entry_module_without_a_console() -> None:
     assert "console=False" in text
     assert text.count('name="bFlipper"') == 2, "the launcher and the folder are both named bFlipper"
     assert '"OriginalFilename", "bFlipper.exe"' in text
+
+
+def test_windows_build_has_a_second_program_for_the_command_line() -> None:
+    """A Windows program without a console has no output, so ``bflipper-cli.exe`` stands next to it."""
+    text = spec()
+    windows = text.split("programs = [exe]\nif IS_WINDOWS:\n")[1].split("\ncoll = COLLECT(")[0]
+    assert text.count("EXE(  # noqa") == 2 and "console=True" in windows
+    assert text.count("Analysis(") == 1 and "a.scripts" in windows and "pyz," in windows, "it shares everything"
+    assert f'name="{entry_module._CLI_PROGRAM}"' in windows, "the entry module goes by this name"
+    assert f'"OriginalFilename", "{entry_module._CLI_PROGRAM}.exe"' in text
+    assert "*programs," in text.split("COLLECT(")[1]
+
+
+def test_setup_waits_for_a_command_that_runs() -> None:
+    """The command line holds the same mutex, so Setup never replaces files under it."""
+    assert "runtime.hold_windows_mutex()" in read(SRC, "cli", "__init__.py")
+    for line in iss_section("Messages"):
+        assert "A bflipper-cli command that runs counts as well: wait until it has finished." in line
 
 
 def test_macos_bundle_declares_bluetooth_and_matches_the_qt_wheel() -> None:
@@ -407,7 +440,7 @@ def test_desktop_entry_matches_the_bundle() -> None:
     assert f'"$APPDIR/usr/share/applications/{runtime.DESKTOP_FILE_ID}.desktop"' in script
     assert '"$APPDIR/bflipper.png"' in script and "apps/bflipper.png" in script
     assert 'exec "$HERE/usr/bin/bFlipper" "$@"' in script
-    assert "bFlipper-$VERSION-x86_64.AppImage" in script
+    assert "bFlipper-$VERSION-$ARCH.AppImage" in script
 
 
 def test_desktop_entry_registers_no_links() -> None:
@@ -423,6 +456,196 @@ def test_appimage_build_checks_the_xcb_libraries() -> None:
     for plugin in ("platforms/libqxcb.so", "platforms/libqwayland*.so", "imageformats/libqsvg.so"):
         assert plugin in script, plugin
     assert '--runtime-file "$APPIMAGE_RUNTIME"' in script
+
+
+def test_appimage_build_names_each_architecture_like_the_updater() -> None:
+    """The architecture is the one of the machine unless it is given, and must be that of the bundle."""
+    script = read(PACKAGING, "linux", "build-appimage.sh")
+    assert 'case "${2:-$(uname -m)}" in' in script
+    rows = re.findall(r"^    (\S+) \| (\S+)\) ARCH=(\S+) MACHINE=(\d+) LOADER=(\S+) ;;$", script, re.M)
+    assert [row[2:] for row in rows] == [
+        ("x86_64", "62", "/lib64/ld-linux-x86-64.so.2"),
+        ("aarch64", "183", "/lib/ld-linux-aarch64.so.1"),
+    ]
+    for _name, _other, arch, machine, _loader in rows:
+        ours = runtime._ARCH[arch]
+        assert runtime.asset_name("1.2.3", runtime.InstallKind.APPIMAGE, ours) == f"bFlipper-1.2.3-{arch}.AppImage"
+        assert selfapply._ELF_MACHINE[ours] == int(machine)
+    assert 'od -An -tu2 -j18 -N2 "$BUNDLE/bFlipper"' in script
+    assert 'ARCH="$ARCH" VERSION="$VERSION" appimagetool' in script
+
+
+#: What ``objdump -p`` prints of a library, as far as the script reads it.
+OBJDUMP = """
+Program Header:
+    LOAD off    0x0000000000000000 vaddr 0x0000000000000000 paddr 0x0000000000000000 align 2**{align}
+         filesz 0x000000000000d5a8 memsz 0x000000000000d5a8 flags r-x
+   STACK off    0x0000000000000000 vaddr 0x0000000000000000 paddr 0x0000000000000000 align 2**4
+
+Version References:
+  required from libc.so.6:
+{versions}
+"""
+
+
+def build_appimage(folder: Path, arch: str, *libraries: tuple[int, list[str]]) -> tuple[int, str, str]:
+    """Run build-appimage.sh on a bundle of empty files. Returns its exit code, its errors and the AppRun.
+
+    Args:
+        folder: a new folder for the checkout.
+        arch: ``x86_64`` or ``aarch64``.
+        libraries: alignment (a power of two) and glibc versions that ``objdump`` prints, for each library.
+    """
+    script = read(PACKAGING, "linux", "build-appimage.sh")
+    shutil.copytree(PACKAGING / "linux", folder / "packaging" / "linux")
+    shutil.copytree(ICONS, folder / "packaging" / "icons")
+    bundle = folder / "dist" / "bFlipper"
+    lists = [(name, shlex.split(words)) for name, words in re.findall(r"^for (\w+) in (.*?); do$", script, re.M | re.S)]
+    assert [name for name, _words in lists] == ["lib", "lib", "text", "plugin", "plugin", "size"]
+    needed = [*lists[0][1], *lists[2][1]]
+    needed += [f"PySide6/Qt/plugins/{word.replace('*', '')}" for _name, words in lists[3:5] for word in words]
+    for name in needed:
+        path = bundle / "_internal" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("text\n", encoding="utf-8")
+    machine = {"x86_64": 62, "aarch64": 183}[arch]
+    (bundle / "bFlipper").write_bytes(b"\x7fELF\x02\x01\x01" + bytes(11) + machine.to_bytes(2, "little") + bytes(44))
+    (bundle / "bFlipper").chmod(0o755)
+    printed = "".join(
+        OBJDUMP.format(align=align, versions="\n".join(f"    0x06969197 0x00 03 GLIBC_{v}" for v in versions))
+        for align, versions in libraries
+    )
+    (folder / "objdump.txt").write_text(printed, encoding="utf-8")
+    tools = folder / "tools"
+    tools.mkdir()
+    for name, text in {"objdump": f"cat {shlex.quote(str(folder / 'objdump.txt'))}", "appimagetool": "exit 0"}.items():
+        (tools / name).write_text(f"#!/bin/sh\n{text}\n", encoding="utf-8")
+        (tools / name).chmod(0o755)
+    done = subprocess.run(
+        ["bash", str(folder / "packaging" / "linux" / "build-appimage.sh"), "1.2.3", arch],
+        env={"PATH": f"{tools}{os.pathsep}{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    apprun = folder / "dist" / "bFlipper.AppDir" / "AppRun"
+    return done.returncode, done.stderr, apprun.read_text(encoding="utf-8") if apprun.exists() else ""
+
+
+linux_only = pytest.mark.skipif(sys.platform != "linux", reason="an AppImage is built on Linux")
+
+
+@linux_only
+@pytest.mark.parametrize(("arch", "align"), [("aarch64", 14), ("x86_64", 12)])
+def test_appimage_build_takes_the_newest_glibc_version_any_library_needs(tmp_path: Path, arch: str, align: int) -> None:
+    code, errors, apprun = build_appimage(tmp_path, arch, (16, ["2.17", "2.38"]), (align, ["2.4", "2.17"]))
+    assert (code, errors) == (0, "")
+    assert f"\nneed_arch={arch}\n" in apprun and "\nneed_glibc=2.38\n" in apprun
+
+
+@linux_only
+@pytest.mark.parametrize("aligns", [(12, 16), (16, 12), (16, 13, 16)])
+def test_appimage_build_refuses_a_library_16_kib_pages_cannot_load(tmp_path: Path, aligns: tuple[int, ...]) -> None:
+    """Raspberry Pi 5 and Apple silicon map files in pages of 16 KiB (2**14): one library is enough to fail."""
+    code, errors, apprun = build_appimage(tmp_path, "aarch64", *((align, ["2.17"]) for align in aligns))
+    assert code == 1 and apprun == ""
+    assert f"has a file aligned to 2**{min(aligns)} bytes, less than a page of 16 KiB" in errors
+
+
+@linux_only
+@pytest.mark.parametrize("arch", ["aarch64", "x86_64"])
+def test_appimage_build_says_that_objdump_told_nothing(tmp_path: Path, arch: str) -> None:
+    code, errors, apprun = build_appimage(tmp_path, arch)
+    assert (code, apprun) == (1, "")
+    assert errors == "cannot tell which glibc dist/bFlipper needs (objdump)\n"
+
+
+APPRUN_LOADER = "/bin/sh"  # stands for a program loader that is there
+
+
+def apprun(
+    folder: Path,
+    *,
+    machine: str = "aarch64",
+    bits: str = "64",
+    libc: str | None = "glibc 2.39",
+    loader: str = APPRUN_LOADER,
+) -> Path:
+    """The AppRun that build-appimage.sh writes, for ARM64 and glibc 2.38, on a system made of the arguments.
+
+    ``uname -m`` always says ``aarch64``: box64 answers that very command with the processor it emulates.
+    """
+    script = read(PACKAGING, "linux", "build-appimage.sh")
+    parts = re.findall(r"<<'?APPRUN'?\n(.*?)^APPRUN$", script, re.M | re.S)
+    assert len(parts) == 2
+    head = parts[0].replace("$ARCH", "aarch64").replace("$LOADER", loader).replace("$GLIBC", "2.38")
+    assert "$" not in head
+    answer = "exit 1" if libc is None else f"echo {libc}"
+    (folder / "usr" / "bin").mkdir(parents=True)
+    (folder / "tools").mkdir()
+    files = {
+        "AppRun": head + parts[1],
+        "usr/bin/bFlipper": '#!/bin/sh\necho "started: $*"\n',
+        "tools/getconf": f"#!/bin/sh\ncase $1 in LONG_BIT) echo {bits} ;; *) {answer} ;; esac\n",
+        "tools/uname": f"#!/bin/sh\ncase $* in -m) echo aarch64 ;; *) echo Linux {machine} ;; esac\n",
+        "tools/zenity": '#!/bin/sh\necho "$*" >"$(dirname "$0")/../window.txt"\n',
+    }
+    for name, text in files.items():
+        (folder / name).write_text(text, encoding="utf-8")
+        (folder / name).chmod(0o755)
+    return folder / "AppRun"
+
+
+def start_apprun(program: Path, *arguments: str, **env: str) -> subprocess.CompletedProcess[str]:
+    path = f"{program.parent / 'tools'}{os.pathsep}{os.environ['PATH']}"
+    return subprocess.run(
+        [str(program), *arguments], env={"PATH": path, **env}, capture_output=True, text=True, timeout=60, check=False
+    )
+
+
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="runs a shell script")
+
+
+@posix_only
+@pytest.mark.parametrize("libc", ["glibc 2.38", "glibc 2.39", "glibc 2.100", "glibc 3.0", None, "something else"])
+def test_apprun_starts_the_program_on_a_system_that_fits(tmp_path: Path, libc: str | None) -> None:
+    """Also where nobody can tell which C library it is: the loader decides then."""
+    done = start_apprun(apprun(tmp_path, libc=libc), "--self-test=a file", "two")
+    assert (done.returncode, done.stdout, done.stderr) == (0, "started: --self-test=a file two\n", "")
+
+
+@posix_only
+@pytest.mark.parametrize("libc", ["glibc 2.36", None])
+def test_apprun_leaves_another_processor_to_its_emulator(tmp_path: Path, libc: str | None) -> None:
+    """box64 and QEMU bring the loader and the C library themselves; the system has only its own."""
+    program = apprun(tmp_path, machine="x86_64", libc=libc, loader="/lib/no-such-loader.so.1")
+    done = start_apprun(program, "--self-test=report.json")
+    assert (done.returncode, done.stdout, done.stderr) == (0, "started: --self-test=report.json\n", "")
+
+
+@posix_only
+@pytest.mark.parametrize(
+    ("system", "message"),
+    [
+        ({"libc": "glibc 2.36"}, "This bFlipper needs glibc 2.38 or newer. This system has glibc 2.36: it is too old."),
+        ({"libc": "glibc 2.4"}, "This bFlipper needs glibc 2.38 or newer. This system has glibc 2.4: it is too old."),
+        ({"libc": "glibc 1.99"}, "needs glibc 2.38 or newer. This system has glibc 1.99"),
+        ({"bits": "32", "machine": "armv8l"}, "This bFlipper needs a 64-bit system (aarch64)."),
+        ({"bits": "32"}, "This bFlipper needs a 64-bit system (aarch64). The programs of this system are 32-bit"),
+        ({"libc": None, "loader": "/lib/no-such-loader.so.1"}, "This system has no /lib/no-such-loader.so.1."),
+    ],
+)
+def test_apprun_says_why_it_cannot_start(tmp_path: Path, system: dict[str, Any], message: str) -> None:
+    program = apprun(tmp_path, **system)
+    done = start_apprun(program, "--self-test=report.json", DISPLAY=":0")
+    assert done.returncode == 1 and done.stdout == ""
+    assert done.stderr.startswith("bFlipper: ") and message in done.stderr
+    assert not (tmp_path / "window.txt").exists(), "the updater runs the self-test; nobody would close a window"
+    assert start_apprun(program).returncode == 1
+    assert not (tmp_path / "window.txt").exists(), "no display"
+    assert start_apprun(program, WAYLAND_DISPLAY="wayland-0").returncode == 1  # a double click
+    assert message in (tmp_path / "window.txt").read_text(encoding="utf-8")
 
 
 # ---------------------------------------------------------------- libraries of the desktop, licence texts
@@ -455,7 +678,7 @@ def test_spec_leaves_the_desktops_libraries_to_the_desktop(host_libraries: Modul
     patterns = host_libraries.HOST_LIBRARIES
     for name in ("libstdc++.so.6", "libgcc_s.so.1", "libglib-2.0.so.0", "libgobject-2.0.so.0", "libgio-2.0.so.0",
                  "libfontconfig.so.1", "libfreetype.so.6", "libz.so.1", "libexpat.so.1", "libX11.so.6",
-                 "libX11-xcb.so.1", "libdbus-1.so.3"):  # fmt: skip
+                 "libX11-xcb.so.1", "libdbus-1.so.3", "libdrm.so.2", "libgbm.so.1"):  # fmt: skip
         assert any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns), name
     # What some desktops lack stays in the bundle: build-appimage.sh insists on these.
     script = read(PACKAGING, "linux", "build-appimage.sh")
@@ -481,9 +704,9 @@ def test_gtk_theme_plugin_asks_for_nothing_the_bundle_would_copy(host_libraries:
     assert (plugin.parent / "libqxdgdesktopportal.so").is_file()
     names = host_libraries.needed(plugin)
     assert "libgtk-3.so.0" in names and "libgdk-3.so.0" in names
-    # Qt itself, what PyInstaller never copies (the C library, OpenGL), and libxkbcommon, which
-    # the bundle carries for Qt in any case.
-    own = {"libxkbcommon.so.0", "libGL.so.1", "libc.so.6", "libm.so.6"}
+    # Qt itself, what PyInstaller never copies (the C library with its loader, which files for
+    # ARM64 name, and OpenGL), and libxkbcommon, which the bundle carries for Qt in any case.
+    own = {"libxkbcommon.so.0", "libGL.so.1", "libc.so.6", "libm.so.6", "ld-linux-aarch64.so.1"}
     other = [
         name
         for name in names
@@ -500,8 +723,8 @@ def test_appimage_build_refuses_the_desktops_libraries() -> None:
     assert refused is not None
     names = refused.group(1).replace("\\", " ").split()
     for name in ("libstdc++.so.6", "libglib-2.0.so.0", "libfontconfig.so.1", "libz.so.1", "libX11.so.6",
-                 "libdbus-1.so.3", "libsystemd.so.0", "libgtk-3.so.0", "libgdk-3.so.0", "libpango-1.0.so.0",
-                 "libcairo.so.2", "libgdk_pixbuf-2.0.so.0", "libharfbuzz.so.0"):  # fmt: skip
+                 "libdbus-1.so.3", "libsystemd.so.0", "libdrm.so.2", "libgbm.so.1", "libgtk-3.so.0", "libgdk-3.so.0",
+                 "libpango-1.0.so.0", "libcairo.so.2", "libgdk_pixbuf-2.0.so.0", "libharfbuzz.so.0"):  # fmt: skip
         assert name in names, name
     for text in ("licenses/LGPL-3.0.txt", "licenses/GPL-3.0.txt", "licenses/Python/LICENSE.txt"):
         assert text in script, text
@@ -603,11 +826,28 @@ def test_prune_takes_out_the_desktops_libraries_and_what_only_they_need(host_lib
         *[
             (name, f"{system}/{name}", "BINARY")
             for name in (
-                "libglib-2.0.so.0", "libgobject-2.0.so.0", "libz.so.1", "libzstd.so.1", "libstdc++.so.6",
-                "libdbus-1.so.3", "libsystemd.so.0", "libgcrypt.so.20", "liblzma.so.5", "libxcb-cursor.so.0",
-                "libxcb-render.so.0", "libX11.so.6", "libfontconfig.so.1", "libfreetype.so.6", "libexpat.so.1",
-                "libuuid.so.1", "libpng16.so.16", "libpcre2-8.so.0", "libffi.so.8", "libxkbcommon.so.0",
-                "libssl.so.3", *gtk,
+                "libglib-2.0.so.0",
+                "libgobject-2.0.so.0",
+                "libz.so.1",
+                "libzstd.so.1",
+                "libstdc++.so.6",
+                "libdbus-1.so.3",
+                "libsystemd.so.0",
+                "libgcrypt.so.20",
+                "liblzma.so.5",
+                "libxcb-cursor.so.0",
+                "libxcb-render.so.0",
+                "libX11.so.6",
+                "libfontconfig.so.1",
+                "libfreetype.so.6",
+                "libexpat.so.1",
+                "libuuid.so.1",
+                "libpng16.so.16",
+                "libpcre2-8.so.0",
+                "libffi.so.8",
+                "libxkbcommon.so.0",
+                "libssl.so.3",
+                *gtk,
             )  # fmt: skip
         ],
     ]
@@ -917,8 +1157,10 @@ def test_workflow_builds_every_platform_and_starts_each_build() -> None:
     builds = release_step("version", "Choose the systems to build for")
     assert """row() { printf '{"os": "%s", "target": "%s", "program": "%s", "kind": "%s"}' "$@"; }""" in builds
     rows = re.findall(r"\$\(row (\S+) (\S+) (\S+) ([\w-]+)\)", builds)
-    assert [target for _os, target, _program, _kind in rows] == ["windows", "linux", "macos-arm64", "macos-x86_64"]
+    targets = [target for _os, target, _program, _kind in rows]
+    assert targets == ["windows", "linux", "linux-arm64", "macos-arm64", "macos-x86_64"]
     assert rows[1][0] == "ubuntu-22.04", "the AppImage is built on the oldest image"
+    assert rows[2][0] == "ubuntu-24.04-arm", "the oldest one that takes the PySide6 wheel for ARM64"
     kinds = {kind for _os, _target, _program, kind in rows}
     assert kinds == {"windows-portable", "folder", "macos-app"}
     assert kinds <= {kind.value for kind in runtime.InstallKind}
@@ -926,6 +1168,7 @@ def test_workflow_builds_every_platform_and_starts_each_build() -> None:
     # repository does not take.
     always, public = builds.split('\n          if [ "$PRIVATE" != "true" ]; then\n', 1)
     assert "row windows-latest windows " in always and "row ubuntu-22.04 linux " in always
+    assert "row ubuntu-24.04-arm linux-arm64 " in always
     assert "macos" not in always.split("        run: |\n", 1)[1]
     assert public.count("row macos-") == 2 and "windows" not in public and "linux" not in public
     folder = release_step("build", "Start the bundle once")
@@ -959,8 +1202,10 @@ def test_appimage_is_started_unpacked_mounted_and_on_a_bare_system() -> None:
         r'smoke_test\.py bundle "\$appimage" --version "\$VERSION" --kind appimage( --extract)?\n', started
     )
     assert runs == [" --extract", ""]
+    assert 'smoke_test.py cli "$appimage" --version "$VERSION"\n' in started
     bare = release_step("build", "Start the AppImage on a bare system")
-    assert "docker run" in bare and "ubuntu:22.04" in bare
+    # The system it was built on, for each architecture.
+    assert "docker run" in bare and "aarch64) image=ubuntu:24.04 ;;\n            *) image=ubuntu:22.04 ;;" in bare
     installed = re.search(r"apt-get install -y -qq ([^>\n]+) >/dev/null", bare)
     assert installed is not None
     # An X server, and what the AppImage leaves to the desktop: OpenGL, fontconfig, glib, X11,
@@ -989,7 +1234,7 @@ def test_appimage_is_started_on_a_current_distribution() -> None:
     """Built on the oldest system, it must fit the newer libraries of a current one."""
     body = release_job("build")
     current = release_step("build", "Start the AppImage on a current distribution")
-    assert "if: matrix.target == 'linux'" in current and "timeout-minutes: 15" in current
+    assert "if: startsWith(matrix.target, 'linux')" in current and "timeout-minutes: 15" in current
     assert "docker run" in current and "fedora:latest" in current
     assert "XDG_CURRENT_DESKTOP=GNOME BFLIPPER_SELFTEST_PLATFORM=xcb xvfb-run -a ./bFlipper.AppImage" in current
     assert "--appimage-extract-and-run --self-test=/out/report.json >/out/output.txt 2>&1" in current
@@ -1015,6 +1260,23 @@ def test_appimage_is_started_on_a_current_distribution() -> None:
     assert [body.index(name) for name in order] == sorted(body.index(name) for name in order)
 
 
+def test_every_linux_step_runs_for_both_architectures() -> None:
+    body = release_job("build")
+    assert "matrix.target == 'linux'" not in body
+    assert body.count("if: startsWith(matrix.target, 'linux')") == 6
+    assert "x86_64.AppImage" not in body, "a step for both must ask the machine"
+    old = release_step("build", "Start the AppImage on a system that is too old")
+    assert "aarch64) image=debian:12 ;;\n            *) image=debian:11 ;;" in old
+    assert '[ "$code" -ne 1 ] || ! grep -Eq "needs glibc [0-9.]+ or newer"' in old
+
+
+def test_arm64_image_takes_the_pyside6_wheel() -> None:
+    """The wheel says which glibc it needs; the build image must have it (Ubuntu 24.04: 2.39)."""
+    wheels = [wheel["url"] for wheel in locked()["pyside6-essentials"]["wheels"]]
+    needed = [match for url in wheels for match in re.findall(r"manylinux_2_(\d+)_aarch64", url)]
+    assert needed == ["39"], "another wheel: choose the image, the two containers and the README text again"
+
+
 def test_macos_bundle_is_started_again_after_signing() -> None:
     body = release_job("build")
     signed = release_step("build", "Start the signed bundle")
@@ -1037,6 +1299,7 @@ def test_private_repository_builds_windows_and_linux_only(tmp_path: Path) -> Non
             "kind": "windows-portable",
         },
         {"os": "ubuntu-22.04", "target": "linux", "program": "dist/bFlipper/bFlipper", "kind": "folder"},
+        {"os": "ubuntu-24.04-arm", "target": "linux-arm64", "program": "dist/bFlipper/bFlipper", "kind": "folder"},
     ]
 
 
@@ -1046,18 +1309,19 @@ def test_public_repository_builds_every_system(tmp_path: Path) -> None:
     assert [(row["os"], row["target"]) for row in rows] == [
         ("windows-latest", "windows"),
         ("ubuntu-22.04", "linux"),
+        ("ubuntu-24.04-arm", "linux-arm64"),
         ("macos-15", "macos-arm64"),
         ("macos-15-intel", "macos-x86_64"),
     ]
-    assert rows[:2] == build_rows(True, tmp_path / "private")
-    for row in rows[2:]:
+    assert rows[:3] == build_rows(True, tmp_path / "private")
+    for row in rows[3:]:
         assert row["program"] == "dist/bFlipper.app/Contents/MacOS/bFlipper" and row["kind"] == "macos-app"
 
 
 def test_release_file_names_are_the_ones_the_updater_looks_for() -> None:
     """Shipped copies ask for ``runtime.asset_name()`` exactly; the workflow writes these names."""
     suffixes = sorted(runtime.ASSET_SUFFIX.values())
-    assert len(suffixes) == 5
+    assert len(suffixes) == 6
     names = release_step("publish", "Check the file names")
     always = re.search(r"^ +names=\(([^)]+)\)$", names, re.M)
     public = re.search(r'if \[ "\$PRIVATE" != "true" \]; then\n +names\+=\(([^)]+)\)\n +fi\n', names)
@@ -1071,7 +1335,7 @@ def test_release_file_names_are_the_ones_the_updater_looks_for() -> None:
         assert runtime.asset_name("1.2.3", kind, arch) == f"bFlipper-1.2.3-{suffix}"
     # Where each name is written.
     assert "bFlipper-$env:VERSION-windows-portable.zip" in release_job("build")
-    assert "bFlipper-$VERSION-x86_64.AppImage" in read(PACKAGING, "linux", "build-appimage.sh")
+    assert "bFlipper-$VERSION-$ARCH.AppImage" in read(PACKAGING, "linux", "build-appimage.sh")
     assert "bFlipper-$VERSION-macos-$ARCH.dmg" in read(PACKAGING, "macos", "build-dmg.sh")
     assert "echo arm64 || echo x86_64" in release_job("build")
     sums = release_step("publish", "Checksums")
@@ -1094,21 +1358,22 @@ OTHER_FILES = sorted(suffix for suffix in runtime.ASSET_SUFFIX.values() if "maco
 @pytest.mark.parametrize(
     ("private", "built", "problem"),
     [
-        ("true", OTHER_FILES, None),  # a private repository: three files
+        ("true", OTHER_FILES, None),  # a private repository: four files
         ("true", OTHER_FILES + MACOS_FILES, "unexpected files"),
-        ("true", OTHER_FILES[:2], f"bFlipper-1.2.3-{OTHER_FILES[2]} is missing"),
-        ("false", OTHER_FILES + MACOS_FILES, None),  # a public repository: all five
+        ("true", OTHER_FILES[:3], f"bFlipper-1.2.3-{OTHER_FILES[3]} is missing"),
+        ("true", OTHER_FILES[1:], "bFlipper-1.2.3-aarch64.AppImage is missing"),
+        ("false", OTHER_FILES + MACOS_FILES, None),  # a public repository: all six
         ("false", OTHER_FILES, f"bFlipper-1.2.3-{MACOS_FILES[0]} is missing"),
         ("false", OTHER_FILES + MACOS_FILES[:1], f"bFlipper-1.2.3-{MACOS_FILES[1]} is missing"),
         ("false", [*OTHER_FILES, *MACOS_FILES, "notes.txt"], "unexpected files"),
-        ("", OTHER_FILES, f"bFlipper-1.2.3-{MACOS_FILES[0]} is missing"),  # not known to be private: all five
+        ("", OTHER_FILES, f"bFlipper-1.2.3-{MACOS_FILES[0]} is missing"),  # not known to be private: all six
     ],
 )
 def test_publish_wants_exactly_the_files_of_the_repository_kind(
     tmp_path: Path, private: str, built: list[str], problem: str | None
 ) -> None:
-    """Three files and the checksums from a private repository, all five from a public one."""
-    assert len(OTHER_FILES) == 3 and len(MACOS_FILES) == 2
+    """Four files and the checksums from a private repository, all six from a public one."""
+    assert len(OTHER_FILES) == 4 and len(MACOS_FILES) == 2
     artifacts = tmp_path / "artifacts"
     artifacts.mkdir()
     for suffix in built:
@@ -1149,8 +1414,50 @@ def test_build_files_of_a_run_are_kept_for_a_few_days_only() -> None:
 def test_pinned_download_tools_are_checked_by_hash() -> None:
     workflow = release()
     assert "/releases/download/continuous/" not in workflow, "a moving release cannot be checked"
-    assert workflow.count("releases/download/") == len(re.findall(r"^\s+[0-9a-f]{64}  ", workflow, re.M)) == 2
-    assert "sha256sum -c" in workflow
+    names = re.findall(r"^\s+[0-9a-f]{64}  (\S+)$", workflow, re.M)
+    tools = re.findall(r"/releases/download/[^/]+/(\w+)-\$arch", workflow)
+    assert tools == ["appimagetool", "runtime"] and workflow.count("releases/download/") == 2
+    assert names == [f"{tool}-{arch}" for arch in ("x86_64", "aarch64") for tool in tools]
+    build = release_step("build", "Build the AppImage")
+    assert '(cd "$tools" && grep "  $tool-$arch\\$" SUMS | sha256sum -c -)' in build
+    assert build.index("sha256sum -c") < build.index("chmod +x")
+
+
+@pytest.mark.skipif(
+    not HAS_BASH or shutil.which("sha256sum") is None, reason="runs a workflow script with bash and sha256sum"
+)
+@pytest.mark.parametrize("machine", ["x86_64", "aarch64", "riscv64"])
+@pytest.mark.parametrize("damaged", ["", "appimagetool", "runtime"])
+def test_a_changed_download_tool_stops_the_build(tmp_path: Path, machine: str, damaged: str) -> None:
+    """Each architecture is checked against its own two lines, before anything downloaded is started."""
+    fakes, work = tmp_path / "fakes", tmp_path / "work"
+    (work / "packaging" / "linux").mkdir(parents=True)
+    fakes.mkdir()
+    step = release_step("build", "Build the AppImage")
+    for name in re.findall(r"^\s+[0-9a-f]{64}  (\S+)$", step, re.M):
+        digest = hashlib.sha256(name.encode()).hexdigest()
+        step = re.sub(rf"[0-9a-f]{{64}}  {name}$", f"{digest}  {name}", step, flags=re.M)
+    # Every download has its own name as content, except the damaged one.
+    scripts = {
+        fakes / "uname": f"echo {machine}\n",
+        fakes / "curl": f"""name=$(basename "$3"); case $name in "{damaged or "none"}"-*) name=changed ;; esac
+printf %s "$name" >"$3"
+""",
+        work / "packaging" / "linux" / "build-appimage.sh": """[ "$1" = 1.2.3 ] && [ -x "$(command -v appimagetool)" ]
+mkdir -p dist && echo "$(cat "$APPIMAGE_RUNTIME") $(cat "$(command -v appimagetool)")" >"dist/$2.AppImage"
+""",
+    }
+    for file, text in scripts.items():
+        file.write_text("#!/bin/sh\nset -e\n" + text, encoding="utf-8")
+        file.chmod(0o755)
+    env = {"VERSION": "1.2.3", "RUNNER_TEMP": str(tmp_path / "temp"), "PATH": f"{fakes}:{os.environ['PATH']}"}
+    code, _outputs, printed = run_step(step, tmp_path / "step", env, cwd=work)
+    built = work / "dist" / "installer" / f"{machine}.AppImage"
+    if damaged or machine == "riscv64":
+        assert code != 0 and not (work / "dist").exists(), printed
+    else:
+        assert code == 0, printed
+        assert built.read_text(encoding="utf-8") == f"runtime-{machine} appimagetool-{machine}\n"
 
 
 def test_publishing_never_replaces_a_published_file() -> None:
@@ -1401,6 +1708,47 @@ def test_smoke_test_wants_the_program_at_the_top_of_the_portable_zip(smoke: Modu
     archive.write_bytes(b"not a zip")
     with pytest.raises(smoke.SmokeTestError, match="cannot unpack"):
         smoke.check_portable(archive, "1.2.3")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the stand-in program is a shell script")
+def test_smoke_test_checks_the_command_line(
+    smoke: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def program(name: str, before: str, devices: str) -> Path:
+        file = tmp_path / name
+        file.write_text(
+            "#!/bin/sh\n"
+            f'case "$*" in\n"{before}--version") echo "bFlipper 1.2.3";;\n'
+            f'"{before}devices --json") echo \'{devices}\';;\n*) echo "what is $*" >&2; exit 2;;\nesac\n',
+            encoding="utf-8",
+        )
+        file.chmod(0o755)
+        return file
+
+    window = program("bFlipper", "--cli ", '{"ok": true, "devices": []}')
+    assert smoke.main(["cli", str(window), "--version", "1.2.3"]) == 0
+    assert smoke.check_command_line(program("bflipper-cli", "", '{"ok": true, "devices": []}'), "1.2.3")["ok"]
+    assert smoke.main(["cli", str(window), "--version", "1.2.4"]) == 1
+    assert "expected 'bFlipper 1.2.4'" in capsys.readouterr().err
+    with pytest.raises(smoke.SmokeTestError, match="unexpected answer"):
+        smoke.check_command_line(program("odd", "--cli ", '{"ok": false}'), "1.2.3")
+    with pytest.raises(smoke.SmokeTestError, match="ended with 2"):
+        smoke.check_command_line(program("old", "", ""), "1.2.3")
+    with pytest.raises(smoke.SmokeTestError, match="does not exist"):
+        smoke.check_command_line(tmp_path / "none", "1.2.3")
+
+
+def test_smoke_test_starts_both_windows_programs() -> None:
+    source = read(PACKAGING, "smoke_test.py")
+    assert smoke_constant(source, "CLI_PROGRAM") == entry_module._CLI_PROGRAM
+    assert 'check_command_line(Path(tmp) / f"{CLI_PROGRAM}.exe", version)' in source
+    assert 'check_command_line(target / f"{CLI_PROGRAM}.exe", version)' in source
+
+
+def smoke_constant(source: str, name: str) -> str:
+    found = re.search(rf'^{name} = "([^"]+)"$', source, re.M)
+    assert found is not None, name
+    return found.group(1)
 
 
 def test_installer_check_follows_the_updater() -> None:

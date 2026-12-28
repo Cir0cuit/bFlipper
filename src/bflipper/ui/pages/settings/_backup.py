@@ -13,6 +13,7 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 
+from bflipper.core.keys.atomic import replace_file
 from bflipper.core.keys.store import ArchiveStore
 
 __all__ = ["NoKeys", "export_keys", "suggested_name"]
@@ -50,7 +51,7 @@ def export_keys(dest: Path, store: ArchiveStore | None = None) -> int:
             for key in keys:
                 for path in (key.path, *key.extra_files):
                     archive.writestr(path.path_to_key, store.read(path))
-        os.replace(tmp, dest)
+        replace_file(tmp, dest)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise

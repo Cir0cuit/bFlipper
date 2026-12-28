@@ -27,12 +27,13 @@ from pathlib import Path
 from typing import Any
 
 import shiboken6
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QTimer, Signal
 
 from bflipper.core import apps
 from bflipper.core.apps import AppState, FapPackage, InstalledApps, Manifest, NoSdCard
 from bflipper.core.cloud.catalog import AppShort, CatalogClient, CatalogError, Category, Target
 from bflipper.core.connection import unavailable, waiting_text
+from bflipper.core.emulate import FlipperBusy
 from bflipper.core.qt_bridge import DeviceController, NetPool, error_text
 from bflipper.core.settings import SettingsStore
 from bflipper.core.worker import Job, JobContext
@@ -47,6 +48,10 @@ logger = logging.getLogger(__name__)
 OPEN_MIN_API = (0, 18)
 #: Progress share of the download in an install; the upload is the rest (``PrepareFapActionExecutor.kt``).
 _DOWNLOAD_SHARE = 0.10
+#: How long the Flipper may take to open an app before the page says where to look.
+_SLOW_OPEN_MS = 3000
+_SLOW_OPEN_NOTE = "Check the Flipper's screen: it may be asking a question."
+_BACKUP_OUTDATED = "The version included with your firmware stays, or comes back with the next firmware update."
 BUNDLED_TEXT = "Included with your firmware"
 NO_SD_TEXT = "No SD card in the Flipper."
 #: :attr:`ActionView.dialog` values: Install explains in a dialog instead of installing.
@@ -83,6 +88,8 @@ class QueueEntry:
         cancelling: cancel was asked while the device job runs.
         cancel_event: stops the download of an install or update.
         started: the device job has started.
+        slow: opening an app takes so long that the Flipper may be waiting for its user.
+        note: a sentence to add to the result.
     """
 
     task: Task
@@ -92,6 +99,8 @@ class QueueEntry:
     cancelling: bool = False
     cancel_event: threading.Event = field(default_factory=threading.Event)
     started: bool = False
+    slow: bool = False
+    note: str = ""
 
 
 @dataclass(frozen=True)
@@ -102,7 +111,7 @@ class ActionView:
         text: main button text, or the busy text.
         enabled: the main button can be clicked.
         primary: the main button is the orange main action.
-        note: why the app cannot be installed (empty when it can).
+        note: why the app cannot be installed (empty when it can), or what to do while ``busy``.
         busy: an action runs: show progress (and Cancel) instead of the button.
         progress: 0.0-1.0, ``None`` for an unknown amount.
         cancellable: Cancel can be clicked.
@@ -210,7 +219,7 @@ class AppsModel(QObject):
 
     def wait_text(self, text: str) -> str:
         """``text``, or what a device job submitted now waits for (the sync, a firmware update)."""
-        return waiting_text(self.controller.status, text, self.controller.exclusive)
+        return waiting_text(self.controller.status, text, self.controller.exclusive, self.controller.occupied)
 
     @property
     def can_open(self) -> bool:
@@ -229,7 +238,14 @@ class AppsModel(QObject):
     def has_backup(self, manifest: Manifest) -> bool:
         """Deleting this app puts the firmware's own copy back."""
         backup = self._backup(manifest.path)
-        return backup is not None and backup.is_file()
+        return backup is not None and backup.is_file() and not apps.backup_outdated(backup, self.target)
+
+    def delete_note(self, manifest: Manifest) -> str:
+        """What deleting this app does to the firmware's own copy ("" when there is none)."""
+        if self.has_backup(manifest):
+            return "The version included with your firmware will be put back."
+        backup = self._backup(manifest.path)
+        return _BACKUP_OUTDATED if backup is not None and backup.is_file() else ""
 
     def _backup(self, path: str) -> Path | None:
         info = self.controller.device_info
@@ -453,8 +469,11 @@ class AppsModel(QObject):
         if self.is_bundled(app) and not replace_bundled:
             return
         device_id = info.device_id
-        backup = apps.backup_file(device_id, apps.install_path(app)) if replace_bundled else None
         previous = self.manifest(app.id)
+        if previous is not None:  # keeps an existing backup in step with the update
+            backup = self._backup(previous.path)
+        else:
+            backup = apps.backup_file(device_id, apps.install_path(app)) if replace_bundled else None
         uid, entry = app.id, QueueEntry(Task.UPDATE if previous else Task.INSTALL, app)
         self._errors.pop(uid, None)
         self._queue[uid] = entry
@@ -532,7 +551,10 @@ class AppsModel(QObject):
             same_flipper()
             return apps.uninstall(device, ctx, manifest, backup=backup)
 
-        self._run(manifest.uid, QueueEntry(Task.DELETE, self.installed_apps.get(manifest.uid)), delete)
+        entry = QueueEntry(Task.DELETE, self.installed_apps.get(manifest.uid))
+        if not self.has_backup(manifest):
+            entry.note = self.delete_note(manifest)
+        self._run(manifest.uid, entry, delete)
 
     def _same_flipper(self, device_id: str) -> Callable[[], None]:
         """A check for the device worker: the Flipper an action was queued for is still connected."""
@@ -547,7 +569,23 @@ class AppsModel(QObject):
 
     def open(self, manifest: Manifest) -> None:
         """Start an installed app on the Flipper."""
-        self._run(manifest.uid, QueueEntry(Task.OPEN), functools.partial(apps.open_app, manifest=manifest))
+        uid, entry, gui = manifest.uid, QueueEntry(Task.OPEN), self.net.gui
+        backup = self._backup(manifest.path)
+
+        def slow() -> None:
+            if self._queue.get(uid) is entry:
+                entry.slow = True
+                self.app_changed.emit(uid)
+
+        def started() -> None:
+            if shiboken6.isValid(self):
+                QTimer.singleShot(_SLOW_OPEN_MS, self, slow)
+
+        def start(device: FlipperDevice, ctx: JobContext) -> None:
+            gui.post(started)  # not from the click: the job may wait behind a sync for minutes
+            apps.open_app(device, ctx, manifest, backup=backup)
+
+        self._run(uid, entry, start)
 
     def cancel(self, uid: str) -> None:
         """Cancel the install or update of an app."""
@@ -613,7 +651,7 @@ class AppsModel(QObject):
                 self.bundled = self.bundled | {removed.path.casefold()}
                 self.message.emit(f"{name} deleted. The version included with your firmware is back.")
             else:
-                self.message.emit(f"{name} deleted.")
+                self.message.emit(f"{name} deleted. {entry.note}".rstrip())
         elif entry.task is Task.OPEN:
             self.message.emit(f"{name} is open on your Flipper.")
             self.opened.emit(uid)
@@ -623,13 +661,21 @@ class AppsModel(QObject):
     def _failed(self, uid: str, entry: QueueEntry, exc: BaseException) -> None:
         if self._queue.get(uid) is entry:
             del self._queue[uid]
-        if entry.task is Task.OPEN and isinstance(exc, apps.AppBusy):
+        if entry.task is Task.OPEN and isinstance(exc, FlipperBusy):
             self.open_busy.emit(uid)
         elif not isinstance(exc, FlipperCancelled):
             logger.info("%s %s failed: %s", entry.task.value, uid, exc)
             self._errors[uid] = _failure_text(entry.task, exc)
+            if isinstance(exc, apps.AppOutdated) and not self._can_update(uid):
+                self._errors[uid] += " The catalog has no update for it yet."
         self.app_changed.emit(uid)
         self.installed_changed.emit()
+
+    def _can_update(self, uid: str) -> bool:
+        app = self.installed_apps.get(uid)
+        return app is not None and (
+            apps.app_state(app.version, self.manifest(uid), self.target) is AppState.READY_TO_UPDATE
+        )
 
     def _name(self, uid: str) -> str:
         manifest = self.manifest(uid)
@@ -638,7 +684,7 @@ class AppsModel(QObject):
 
 def _busy_view(entry: QueueEntry) -> ActionView:
     if entry.task in (Task.DELETE, Task.OPEN):
-        return ActionView(f"{entry.task.value}...", busy=True)
+        return ActionView(f"{entry.task.value}...", busy=True, note=_SLOW_OPEN_NOTE if entry.slow else "")
     if entry.cancelling:
         return ActionView("Cancelling...", busy=True, progress=entry.progress)
     if entry.progress is None:
@@ -650,6 +696,7 @@ def _busy_view(entry: QueueEntry) -> ActionView:
 
 def _failure_text(task: Task, exc: BaseException) -> str:
     verb = {Task.INSTALL: "install", Task.UPDATE: "update", Task.DELETE: "delete", Task.OPEN: "open"}[task]
-    if isinstance(exc, apps.AppBusy | apps.AppExists | apps.FlipperChanged | NoSdCard | CatalogError):
+    about_app = (apps.AppExists, apps.AppGone, apps.AppNotStarted, apps.AppOutdated)
+    if isinstance(exc, (*about_app, FlipperBusy, apps.FlipperChanged, NoSdCard, CatalogError)):
         return str(exc)
     return f"Could not {verb} the app: {error_text(exc)}"

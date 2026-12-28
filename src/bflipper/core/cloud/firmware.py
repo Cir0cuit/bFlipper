@@ -1,8 +1,9 @@
 """Firmware update directory, channels and version comparison.
 
-bFlipper updates official firmware only, from ``https://update.flipperzero.one/firmware/directory.json``
-(cloud-apis §2). A Flipper whose ``firmware.origin.fork`` is not ``"Official"`` (or is empty) gets no
-update offer; the user can still install official firmware over it explicitly.
+Updates come from the ``directory.json`` of official firmware (cloud-apis §2). Only a Flipper that
+runs official firmware (``firmware.origin.fork``) is offered them. The user can still install
+official firmware over any other firmware explicitly. The installed version is read for every
+firmware.
 
 Ported from the Android app (MIT): ``updater/downloader/.../DownloaderApiImpl.kt`` (latest version
 per channel), ``updater/impl/.../FirmwareVersionBuilderApiImpl.kt`` (channel from the branch),
@@ -12,6 +13,7 @@ per channel), ``updater/impl/.../FirmwareVersionBuilderApiImpl.kt`` (channel fro
 from __future__ import annotations
 
 import enum
+import logging
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -36,7 +38,10 @@ __all__ = [
     "installed_version",
     "is_official",
     "parse_directory",
+    "uses_region_data",
 ]
+
+logger = logging.getLogger(__name__)
 
 #: Hardware target of the Flipper Zero in the directory.
 TARGET = "f7"
@@ -46,11 +51,35 @@ _TIMEOUT_S = 30.0
 _RC_RE = re.compile(r"^\d+\.\d+\.\d+-rc")
 _RELEASE_RE = re.compile(r"^\d+\.\d+\.\d+")
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+#: Version names go into texts with formatting, so nothing else is taken from a directory.
+_VERSION_RE = re.compile(r"^[\w.+-]{1,64}$")
+#: Release tags. Momentum builds a tag with the tag as its branch (``scripts/version.py``).
+#: Unleashed puts the tag in the version (``.drone.yml``), with a letter for its other editions.
+_MOMENTUM_TAG_RE = re.compile(r"^mntm-\d[\w.]*$")
+_UNLEASHED_TAG_RE = re.compile(r"^unlshd-\d[\w.]*$")
+#: What the build scripts write as the version when the commit has no tag.
+_NO_VERSION = frozenset({"", "unknown", "mntm-dev"})
 
-#: The official update directory, the only one bFlipper reads.
+#: The official update directory.
 DIRECTORY_URL = "https://update.flipperzero.one/firmware/directory.json"
 #: ``firmware.origin.fork`` of official firmware.
 OFFICIAL_FORK = "Official"
+
+
+def _runs(fork: str, name: str) -> bool:
+    """``True`` when ``fork`` (``firmware.origin.fork``) is ``name``, compared without case."""
+    return fork.strip().lower() == name.lower()
+
+
+def uses_region_data(fork: str) -> bool:
+    """``True`` when the firmware reads the bands it may send on from ``/int/.region_data``.
+
+    Official firmware and Momentum do, and refuse to send without the file (``region.c``;
+    Momentum documents that the program that installs an update writes it). Unleashed has no
+    region service and allows every frequency of the radio (``furi_hal_region.c``), so the file
+    means nothing to it. Firmware bFlipper does not know counts as reading it.
+    """
+    return not _runs(fork, "Unleashed")
 
 
 class Channel(enum.Enum):
@@ -84,7 +113,7 @@ def is_official(fork: str) -> bool:
 
     An empty fork does not count as official: bFlipper cannot tell what that Flipper runs.
     """
-    return fork.strip().lower() == OFFICIAL_FORK.lower()
+    return _runs(fork, OFFICIAL_FORK)
 
 
 @dataclass(frozen=True)
@@ -92,7 +121,7 @@ class FirmwareVersion:
     """A firmware version on one channel.
 
     ``version`` is the commit hash on :attr:`Channel.DEV`, the version without ``-rc`` on
-    release channels, and the branch name on :attr:`Channel.UNKNOWN`.
+    release channels, and the version or else the branch name on :attr:`Channel.UNKNOWN`.
     """
 
     channel: Channel
@@ -144,25 +173,51 @@ def channel_from_branch(branch: str) -> Channel:
 def installed_version(properties: Mapping[str, str]) -> FirmwareVersion:
     """The installed firmware version from the ``devinfo`` properties.
 
-    Uses ``firmware.branch.name``, ``firmware.commit.hash`` and ``firmware.build.date``.
+    The branch names the channel. The projects build differently, so what the branch says
+    depends on ``firmware.origin.fork``:
+
+    ==================== =============== ============== =======================
+    Build                branch          version        result
+    ==================== =============== ============== =======================
+    Official release     1.5.1           1.5.1          Release 1.5.1
+    Official development dev             unknown        Development <commit>
+    Momentum release     mntm-012        mntm-012       Release mntm-012
+    Momentum development dev             mntm-dev       Development <commit>
+    Momentum branch      956/prs         mntm-dev       956/prs
+    Unleashed release    release-cfw     unlshd-098     Release unlshd-098
+    Unleashed editions   release-cfw     unlshd-098e    Release unlshd-098e
+    Unleashed dev        dev-cfw         1687           Development <commit>
+    RogueMaster          420             rm-420         rm-420
+    ==================== =============== ============== =======================
     """
     branch = properties.get("firmware.branch.name", "").strip()
     commit = properties.get("firmware.commit.hash", "").strip()
+    version = properties.get("firmware.version", "").strip()
     date = properties.get("firmware.build.date") or None
+    fork = properties.get("firmware.origin.fork", "")
     channel = channel_from_branch(branch)
+    if _runs(fork, "Momentum") and _MOMENTUM_TAG_RE.match(branch):
+        return FirmwareVersion(Channel.RELEASE, branch, date)
+    if _runs(fork, "Unleashed"):
+        if branch == "dev-cfw":
+            channel = Channel.DEV
+        elif tag := next((text for text in (version, branch) if _UNLEASHED_TAG_RE.match(text)), ""):
+            return FirmwareVersion(Channel.RELEASE, tag, date)
     if channel is Channel.DEV:
         return FirmwareVersion(channel, commit, date)
     if channel is Channel.RELEASE_CANDIDATE:
         return FirmwareVersion(channel, branch.replace("-rc", ""), date)
-    return FirmwareVersion(channel, branch or properties.get("firmware.version", ""), date)
+    if channel is Channel.UNKNOWN and version.lower() not in _NO_VERSION:
+        return FirmwareVersion(channel, version, date)
+    return FirmwareVersion(channel, branch or version, date)
 
 
 @dataclass(frozen=True)
 class DistributionFile:
-    """A file to download; ``sha256`` is ``None`` when unknown (custom URLs)."""
+    """A file to download and the SHA-256 it must have."""
 
     url: str
-    sha256: str | None = None
+    sha256: str
 
 
 @dataclass(frozen=True)
@@ -205,8 +260,9 @@ def parse_directory(data: Any) -> FirmwareDirectory:
 
     Per channel the version with the highest ``timestamp`` wins; a channel whose newest version
     has no ``f7`` ``update_tgz`` with a URL and a valid SHA-256 (64 hex digits) is left out, so
-    nothing from the server is installed unchecked. Channel ids the app does not know are left
-    out too. ``-rc`` is removed from version strings.
+    nothing from the server is installed unchecked. So is one whose URL is not https, or whose
+    version is not a plain name. Channel ids the app does not know are left out too. ``-rc`` is
+    removed from version strings.
 
     Raises:
         DirectoryError: ``data`` does not look like a firmware directory.
@@ -234,15 +290,28 @@ def parse_directory(data: Any) -> FirmwareDirectory:
         sha256 = str(package.get("sha256") or "").strip() if package is not None else ""
         if package is None or not package.get("url") or not _SHA256_RE.match(sha256):
             continue
+        url, version = str(package["url"]), str(newest.get("version", "")).replace("-rc", "").strip()
+        if not _is_https(url) or not _VERSION_RE.match(version):
+            logger.warning("left out %s %r of the update directory: %s", channel.value, version, url)
+            continue
         releases[channel] = FirmwareRelease(
             channel=channel,
             title=str(entry.get("title") or channel.label),
-            version=FirmwareVersion(channel, str(newest.get("version", "")).replace("-rc", "").strip()),
+            version=FirmwareVersion(channel, version),
             timestamp=_int(newest.get("timestamp")),
-            file=DistributionFile(str(package["url"]), sha256.lower()),
+            file=DistributionFile(url, sha256.lower()),
             changelog=str(newest.get("changelog") or ""),
         )
     return FirmwareDirectory(releases)
+
+
+def _is_https(url: str) -> bool:
+    """``True`` for an https URL with a host."""
+    try:
+        parsed = httpx.URL(url)
+    except (httpx.InvalidURL, TypeError, ValueError):
+        return False
+    return parsed.scheme == "https" and bool(parsed.host)
 
 
 def _int(value: Any) -> int:
@@ -282,10 +351,10 @@ class UpdateCheck:
         current: installed version.
         release: the release of the chosen channel, ``None`` if the server has none.
         available: the user can install ``release`` (it is newer, or a different channel, or
-            the Flipper does not run official firmware).
+            the Flipper runs other firmware).
         other_channel: ``release`` is on another channel than the installed firmware.
-        other_firmware: the Flipper does not run official firmware, so ``release`` would replace
-            its firmware. Never offered by itself; install only on an explicit request.
+        other_firmware: the Flipper does not run official firmware, so ``release`` would replace its
+            firmware. Never offered by itself; install only on an explicit request.
     """
 
     current: FirmwareVersion
@@ -311,7 +380,7 @@ def check_update(
     """Decide whether ``directory`` has an update for the installed firmware (``UpdateCardHelper``).
 
     Args:
-        directory: the official update directory.
+        directory: the update directory.
         current: :func:`installed_version` of the Flipper.
         fork: the Flipper's ``firmware.origin.fork``.
         channel: the channel the user picked; default :func:`default_channel`.
@@ -324,4 +393,5 @@ def check_update(
         return UpdateCheck(current, None, False, chosen is not current.channel, other_firmware)
     newer = release.version.is_newer_than(current)
     available = always or other_firmware or newer is None or newer or current.channel is Channel.UNKNOWN
-    return UpdateCheck(current, release, available, release.version.channel is not current.channel, other_firmware)
+    other_channel = release.version.channel is not current.channel
+    return UpdateCheck(current, release, available, other_channel, other_firmware)

@@ -31,6 +31,10 @@ Modelled exactly (the transport must cope with all of it):
   closes the session (as ``rpc.c`` empties its buffer before it acts on the disconnect).
 * Device Information (manufacturer, serial ``"1.0"``, hardware target, software revision, RPC
   version) and Battery Service (level, power state with charging bits 0x30).
+* PIN lock (:meth:`FakeBlePeripheral.pin_lock`): official firmware and Unleashed keep the session.
+  Momentum and RogueMaster profiles close it: the credits become 0 (notified), what the host
+  writes is lost and the RPC status stays at 1. A new connection gets no session either. The
+  session opens again with :meth:`FakeBlePeripheral.pin_unlock`.
 * One central at a time: while connected, a second client gets "device not found".
 * A link the computer's Bluetooth service already holds (:attr:`FakeBlePeripheral.os_link`, as
   BlueZ keeps one after pairing or after a program exited without disconnecting): the Flipper
@@ -49,6 +53,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 from bflipper.flipper.ble import (
@@ -66,6 +71,7 @@ from bflipper.flipper.ble import (
     RPC_BUFFER_SIZE,
 )
 from bflipper.flipper.testing.fake_flipper import FakeFlipper
+from bflipper.flipper.testing.firmware import FirmwareProfile
 
 __all__ = ["FakeBleakClient", "FakeBleakError", "FakeBlePeripheral", "FakeCharacteristic"]
 
@@ -202,12 +208,25 @@ class FakeBleakClient:
             loop.call_soon_threadsafe(cb, self)
 
 
+@dataclass
+class _Drop:
+    """A link the Flipper is about to drop, once the host got what the Flipper had to say before."""
+
+    client: FakeBleakClient
+    reason: str
+    at: float
+    #: Bytes that still go out first; ``None`` until :attr:`at`.
+    backlog: int | None = None
+
+
 class FakeBlePeripheral:
     """A Flipper Zero advertising the serial BLE profile, backed by a :class:`FakeFlipper`.
 
     Args:
         flipper: RPC engine to use; a new :class:`FakeFlipper` (shut down with this object) if None.
-        address, name, color, rssi: advertisement data.
+        firmware: firmware profile of the new :class:`FakeFlipper` (give a ``flipper`` its own).
+        address, name, color, rssi: advertisement data. The name is "Flipper Fakey" by default, or
+            what the firmware makes of the Flipper's name.
         mtu: ATT MTU the connection negotiates (the Flipper allows at most 414).
         mtu_delay: seconds after connecting until ``mtu_size`` reports ``mtu`` (23 before).
         bonded: the host has a valid bond (else authentication errors, no RPC session).
@@ -215,7 +234,8 @@ class FakeBlePeripheral:
         buffer_size: RPC input buffer = credit window (1024 on the real firmware).
         refill_before_response: the refill notification arrives before the write response.
         refill_delay: extra seconds before a refill notification (a slow SD card).
-        battery_level, charging, software_revision, hardware_target, rpc_version: GATT values.
+        battery_level, charging, software_revision, hardware_target, rpc_version: GATT values; the
+            software revision and the RPC version default to those of the firmware profile.
 
     Assertion state: :attr:`writes` (sizes), :attr:`overruns`, :attr:`indications` (sizes),
     :attr:`credit_notifications`, :attr:`connects`, :attr:`disconnect_reasons`, :attr:`restarts`,
@@ -229,8 +249,9 @@ class FakeBlePeripheral:
         self,
         flipper: FakeFlipper | None = None,
         *,
+        firmware: FirmwareProfile | None = None,
         address: str = "80:E1:26:00:12:34",
-        name: str = "Flipper Fakey",
+        name: str | None = None,
         color: str | None = "black",
         rssi: int = -60,
         mtu: int = 414,
@@ -242,15 +263,27 @@ class FakeBlePeripheral:
         refill_delay: float = 0.0,
         battery_level: int = 87,
         charging: bool = False,
-        software_revision: str = "deadbeef dev 1 01-01-2026",
+        software_revision: str | None = None,
         hardware_target: str = "7",
-        rpc_version: str = "0.25",
+        rpc_version: str | None = None,
         advertising: bool = True,
     ) -> None:
         self._own_flipper = flipper is None
-        self.flipper = flipper if flipper is not None else FakeFlipper(name=name.removeprefix("Flipper ") or "Fakey")
+        if flipper is None:
+            own_name = (name or "").removeprefix("Flipper ") or "Fakey"
+            flipper = FakeFlipper(name=own_name, firmware=firmware)
+        self.flipper = flipper
+        flipper.on_ble_taken = lambda: self._drop_after_output("Bad USB types over Bluetooth", 0.05)
+        firmware = flipper.firmware
+        if firmware is not None:
+            name = name or f"{firmware.ble_name_prefix}{flipper.name}"
+            # dev_info_service.c: commit, branch (or version), branch number, build date
+            second = firmware.version if firmware.ble_revision == "version" else firmware.branch
+            revision = f"{firmware.commit} {second} 0 {firmware.build_date}"
+            software_revision = software_revision or revision
+            rpc_version = rpc_version or "{}.{}".format(*firmware.protobuf)
         self.address = address.upper()
-        self.name = name
+        self.name = name or "Flipper Fakey"
         self.color = color
         self.rssi = rssi
         self.mtu = mtu
@@ -262,9 +295,9 @@ class FakeBlePeripheral:
         self.refill_delay = refill_delay
         self.battery_level = battery_level
         self.charging = charging
-        self.software_revision = software_revision
+        self.software_revision = software_revision or "deadbeef dev 1 01-01-2026"
         self.hardware_target = hardware_target
-        self.rpc_version = rpc_version
+        self.rpc_version = rpc_version or "0.25"
         self.advertising = advertising
         #: The computer's Bluetooth service holds a link no program uses: no advertising, and
         #: only a client made from a device object connects (it takes the link; then cleared).
@@ -293,10 +326,12 @@ class FakeBlePeripheral:
         self._client: FakeBleakClient | None = None
         self._conn = 0
         self._session_open = False
+        self._rpc_active = False  # the RPC status characteristic
         self._session = 0  # the FakeFlipper's number for the open RPC session
         self._session_due: float | None = None
         self.credits = 0
         self._subs: dict[str, Callable[..., Any]] = {}
+        self._drop: _Drop | None = None
         #: ``(connection, sequence number, written bytes)``; ``None`` for the bytes closes the session.
         self._input: collections.deque[tuple[int, int, bytes | None]] = collections.deque()
         self._enqueued = 0
@@ -341,6 +376,58 @@ class FakeBlePeripheral:
         if client is not None:
             self._detach(client, reason)
 
+    def _drop_after_output(self, reason: str, delay: float = 0.0) -> None:
+        """Drop the link after ``delay`` seconds and once the host got the output of the requests so far."""
+        with self._cond:
+            if self._client is not None:
+                self._drop = _Drop(self._client, reason, time.perf_counter() + delay)
+
+    def _drop_due(self) -> _Drop | None:
+        """The drop whose time has come. For the indicator thread: between two indications none is on its way."""
+        with self._cond:
+            drop, session_open = self._drop, self._session_open
+        if drop is None or time.perf_counter() < drop.at:
+            return None
+        if drop.backlog is None:  # the RPC engine is done with the request: its answer is in the output
+            drop.backlog = self.flipper.ble_output_pending() if session_open else 0
+        return drop if drop.backlog <= 0 else None
+
+    def _lock_ends_session(self) -> bool:
+        firmware = self.flipper.firmware
+        return firmware is not None and firmware.lock_closes_ble_rpc and not self.flipper.allow_locked_rpc_ble
+
+    def pin_lock(self) -> None:
+        """The Flipper locks with a PIN: the USB port goes away, and see the module docstring."""
+        if self._lock_ends_session():
+            self._close_session()
+        self.flipper.pin_lock()
+
+    def pin_unlock(self) -> None:
+        """The PIN was entered: USB is back, and a session that the lock closed opens again."""
+        self.flipper.pin_unlock()
+        with self._cond:
+            if self._client is not None and self.bonded and not self._session_open:
+                self._session_due = time.perf_counter()
+                self._cond.notify_all()
+
+    def _close_session(self) -> None:
+        """``bt_close_rpc_connection()`` of Momentum and RogueMaster (bt.c)."""
+        with self._cond:
+            self._session_due = None
+            if not self._session_open:
+                return
+            self._session_open = False
+            self.credits = 0
+            self._enqueued += 1
+            self._input.append((self._conn, self._enqueued, None))
+            client = self._client
+            flow = self._subs.get(CHAR_FLOW_CONTROL_UUID)
+            self._cond.notify_all()
+        if client is not None and flow is not None:
+            self.credit_notifications += 1
+            client._deliver(flow, CHAR_FLOW_CONTROL_UUID, (0).to_bytes(4, "big"), wait=None)
+        self.wait_idle()
+
     def inject_indication(self, data: bytes) -> None:
         """Deliver raw bytes as one indication (e.g. garbage to test stream errors)."""
         with self._cond:
@@ -351,10 +438,10 @@ class FakeBlePeripheral:
 
     def wait_idle(self, timeout: float = 2.0) -> bool:
         """Wait until the RPC engine consumed every written byte and closed the session of a dropped link."""
-        end = time.monotonic() + timeout
+        end = time.perf_counter() + timeout
         with self._cond:
             while self._consumed < self._enqueued:
-                remaining = end - time.monotonic()
+                remaining = end - time.perf_counter()
                 if remaining <= 0:
                     return False
                 self._cond.wait(remaining)
@@ -390,23 +477,25 @@ class FakeBlePeripheral:
             self._conn += 1
             self._client = client
             client._connected = True
-            client._connected_at = time.monotonic()
+            client._connected_at = time.perf_counter()
             self.connects += 1
             self._subs = {}
             self.credits = 0
             self._session_open = False
             if self.bonded:
-                self._session_due = time.monotonic() + max(0.0, self.session_open_delay)
+                self._session_due = time.perf_counter() + max(0.0, self.session_open_delay)
             self._cond.notify_all()
 
     def _open_session(self) -> None:
         """The link is encrypted: the RPC session opens and the credits become the buffer size."""
+        if self.flipper.pin_locked and self._lock_ends_session():
+            return  # rpc_session_open() returns NULL: no credits, and no word about it
         session = self.flipper.ble_session_open()
         with self._cond:
             if self._client is None:
                 return
             self._session = session
-            self._session_open = True
+            self._session_open = self._rpc_active = True
             self.credits = self.buffer_size
             client = self._client
             flow = self._subs.get(CHAR_FLOW_CONTROL_UUID)
@@ -423,7 +512,10 @@ class FakeBlePeripheral:
             if self._client is not client:
                 return
             self._client = None
+            self._drop = None
             client._connected = False
+            if self._session_open:
+                self._rpc_active = False
             self._session_open = False
             self._session_due = None
             self.credits = 0
@@ -438,7 +530,7 @@ class FakeBlePeripheral:
         client._notify_disconnected()
 
     def _mtu_for(self, client: FakeBleakClient) -> int:
-        if time.monotonic() - client._connected_at < self.mtu_delay:
+        if time.perf_counter() - client._connected_at < self.mtu_delay:
             return _DEFAULT_MTU
         return self.mtu
 
@@ -475,7 +567,7 @@ class FakeBlePeripheral:
             if uuid == CHAR_FLOW_CONTROL_UUID:
                 return self.credits.to_bytes(4, "big")
             if uuid == CHAR_RPC_STATUS_UUID:
-                return (1 if self._session_open else 0).to_bytes(4, "little")
+                return int(self._rpc_active).to_bytes(4, "little")
             if uuid in (CHAR_FROM_FLIPPER_UUID, CHAR_TO_FLIPPER_UUID):
                 return b""
         values = {
@@ -505,7 +597,9 @@ class FakeBlePeripheral:
             self._require(client, uuid)
             if uuid == CHAR_RPC_STATUS_UUID:
                 self.rpc_status_writes.append(data)
-                if data and data[0] == 0:
+                # serial_service.c: without a session there is no callback, and nothing happens
+                heard = self._session_open or self.flipper.firmware is None
+                if data and data[0] == 0 and heard:
                     self.restarts += 1
                     drop = "RPC restart requested (BLE stack restarts)"
                 seq = 0
@@ -550,9 +644,9 @@ class FakeBlePeripheral:
             with self._cond:
                 while not self._stop and not self._input:
                     due = self._session_due
-                    if due is not None and time.monotonic() >= due:
+                    if due is not None and time.perf_counter() >= due:
                         break
-                    self._cond.wait(0.5 if due is None else max(0.0, due - time.monotonic()))
+                    self._cond.wait(0.5 if due is None else max(0.0, due - time.perf_counter()))
                 # Input comes first: what is left of the previous connection (its writes and the
                 # close of its session) runs before the next session opens or the thread stops.
                 if self._input:
@@ -602,11 +696,12 @@ class FakeBlePeripheral:
             if refill is not None:
                 self.credit_notifications += 1
                 refill[0]._deliver(refill[1], CHAR_FLOW_CONTROL_UUID, self.buffer_size.to_bytes(4, "big"), wait=None)
-            if drop is not None:
-                # Let the ERROR_DECODE frame (if any) go out first, as the firmware does.
-                end = time.monotonic() + 1.0
-                while self.flipper.ble_output_pending() and time.monotonic() < end:
-                    time.sleep(0.01)
+            if drop is not None and mode == "rpc_closing":
+                self._drop_after_output(drop[1])  # the ERROR_DECODE frame goes out first, as from the firmware
+                with self._cond:
+                    while self._client is drop[0] and not self._stop:
+                        self._cond.wait(0.5)
+            elif drop is not None:
                 self._detach(*drop)
             with self._cond:
                 self._consumed = max(self._consumed, seq)
@@ -616,14 +711,22 @@ class FakeBlePeripheral:
         """The BT thread: send RPC output as indications, one confirmed indication at a time."""
         while True:
             with self._cond:
-                while not self._stop and not (self._client is not None and self._session_open):
+                while not self._stop and not (self._client is not None and (self._session_open or self._drop)):
                     self._cond.wait(0.5)
                 if self._stop:
                     return
                 client = self._client
                 conn = self._conn
                 session = self._session
+                session_open = self._session_open
             assert client is not None
+            drop = self._drop_due()
+            if drop is not None:
+                self._detach(drop.client, drop.reason)
+                continue
+            if not session_open:
+                time.sleep(0.01)  # only the drop is waited for
+                continue
             size = min(self._mtu_for(client) - 3, _SERIAL_VALUE_MAX)
             # Bound to the session of this connection: when the link drops and the next
             # connection's session opens while this call waits, it must not take that session's
@@ -638,6 +741,8 @@ class FakeBlePeripheral:
             if not data:
                 continue
             with self._cond:
+                if self._drop is not None and self._drop.backlog is not None:
+                    self._drop.backlog -= len(data)
                 if conn != self._conn or self._client is not client:
                     continue
                 cb = self._subs.get(CHAR_FROM_FLIPPER_UUID)

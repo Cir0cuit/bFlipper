@@ -8,11 +8,15 @@ on the sidebar here) are replaced or dropped as described in features-device §6
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QFrame, QScrollArea, QVBoxLayout, QWidget
 
 from bflipper.core.selfupdate import Release
 from bflipper.core.settings import EXPERT_MODE
-from bflipper.ui.pages._base import AppContext, Page, register_page
+from bflipper.ui.dialogs.shortcuts import show_shortcuts
+from bflipper.ui.pages._base import AppContext, Command, Page, register_page
 from bflipper.ui.pages.settings._about import AboutSection
 from bflipper.ui.pages.settings._app import AppSection
 from bflipper.ui.pages.settings._data import DataSection
@@ -64,6 +68,32 @@ class SettingsPage(Page):
     def reset(self) -> None:
         """Back to the top of the page."""
         self.scroll_area.verticalScrollBar().setValue(0)
+
+    def commands(self) -> list[Command]:
+        """The places people look for by name."""
+
+        def show(section: QWidget) -> Callable[[], None]:
+            bar = self.scroll_area.verticalScrollBar()
+            # later: a page shown for the first time has no layout yet
+            return lambda: QTimer.singleShot(0, self, lambda: bar.setValue(section.y()))
+
+        def check() -> None:
+            show(self.about)()
+            self.about.check()
+
+        return [
+            Command(
+                "Keyboard shortcuts",
+                lambda: show_shortcuts(self.window()),
+                keywords="keys help",
+                shortcut="window.shortcuts",
+                show_page=False,
+            ),
+            Command("Theme", show(self.app), keywords="dark light appearance colours colors tray start"),
+            Command("Back up keys", show(self.data), keywords="backup zip export logs"),
+            Command("Forget Flipper", show(self.device), keywords="bluetooth pairing unpair clock"),
+            Command("Check for bFlipper updates", check, keywords="version release about"),
+        ]
 
     def attach_updates(self, controller: UpdateController) -> None:
         """Use the app's update controller in the About card (its checks and its update dialog)."""

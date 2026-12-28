@@ -2,22 +2,33 @@
 
 from __future__ import annotations
 
+import gc
 import subprocess
 import sys
 import threading
 import time
 from collections.abc import Iterator
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 import shiboken6
-from helpers import USB
-from PySide6.QtCore import QThread
+from helpers import USB, wait_until
+from PySide6.QtCore import Qt, QThread, QTimer
 from PySide6.QtWidgets import QApplication, QWidget
 
+from bflipper.core import qt_bridge
 from bflipper.core.connection import ConnectionState
 from bflipper.core.errors import RESTART_ADVICE, NotConnected
-from bflipper.core.qt_bridge import DeviceController, GuiCaller, GuiClosed, NetPool, error_sentence, error_text
+from bflipper.core.qt_bridge import (
+    DeviceController,
+    GuiCaller,
+    GuiClosed,
+    GuiCollector,
+    NetPool,
+    error_sentence,
+    error_text,
+)
 from bflipper.core.settings import SavedDevice, SettingsStore
 from bflipper.flipper.errors import FlipperError, FlipperTimeout
 
@@ -239,3 +250,198 @@ def test_job_error_signal_carries_the_restart_advice(qtbot: Any, controller: Dev
     with qtbot.waitSignal(controller.error, timeout=10000) as blocker:
         controller.submit(job)
     assert blocker.args == [f"no reply to RPC storage_list_request (id 9) within 3 s. {RESTART_ADVICE}"]
+
+
+def test_occupied_names_who_holds_the_flipper(qapp: Any) -> None:
+    """The command line that is being stopped, and a backup that waits for it."""
+    controller = DeviceController(SettingsStore(), battery_interval=0)
+    changes: list[str] = []
+    controller.exclusive_changed.connect(lambda _reason: changes.append(controller.occupied))
+    try:
+        controller.set_occupied("the command line")
+        controller.set_occupied("the backup")
+        assert controller.occupied == "the command line" and controller.exclusive == ""
+        controller.set_occupied("the command line", False)
+        assert controller.occupied == "the backup"
+        controller.set_occupied("the command line", False)  # twice does no harm
+        controller.set_occupied("the backup", False)
+        assert changes == ["the command line", "the backup", ""]
+    finally:
+        controller.shutdown()
+
+
+# ---------------------------------------------------------------------------- garbage on the GUI thread
+
+
+class Knot(QTimer):
+    """A running timer that only the cycle collector can free: it refers to itself."""
+
+    def __init__(self, ended: list[bool]) -> None:
+        super().__init__()
+        self.itself = self
+        gui = threading.current_thread()
+        self.destroyed.connect(
+            lambda *_args: ended.append(threading.current_thread() is gui), Qt.ConnectionType.DirectConnection
+        )
+        self.start(60_000)
+
+
+def _litter(thresholds: tuple[int, int, int]) -> None:
+    """Make garbage enough for the automatic collection to look at every object more than once."""
+    for _ in range(4 * thresholds[0] * thresholds[1] * thresholds[2]):
+        loop: list[Any] = []
+        loop.append(loop)
+
+
+@pytest.fixture
+def low_thresholds() -> Iterator[tuple[int, int, int]]:
+    before = gc.get_threshold()
+    gc.set_threshold(200, 3, 3)
+    yield (200, 3, 3)
+    gc.set_threshold(*before)
+
+
+def test_a_worker_never_collects_garbage_while_the_window_runs(
+    qapp: QApplication, low_thresholds: tuple[int, int, int]
+) -> None:
+    """What crashed: a timer or window in a cycle was destroyed by the thread that happened to make objects."""
+    collector = GuiCollector(qapp)
+    ended: list[bool] = []
+    threads: set[str] = set()
+
+    def note(phase: str, _info: dict[str, int]) -> None:
+        if phase == "start":
+            threads.add(threading.current_thread().name)
+
+    gc.callbacks.append(note)
+    try:
+        Knot(ended)
+        worker = threading.Thread(target=_litter, args=(low_thresholds,), name="busy worker")
+        worker.start()
+        worker.join()
+        assert ended == [] and threads == set()
+        wait_until(lambda: ended)  # the event loop runs the timer of the collector
+        assert ended == [True]
+        assert threads == {threading.current_thread().name}
+    finally:
+        gc.callbacks.remove(note)
+        collector.stop()
+
+
+def test_the_collector_leaves_the_setting_as_it_was(qapp: QApplication) -> None:
+    before = gc.isenabled()
+    for state in (True, False):
+        (gc.enable if state else gc.disable)()
+        collector = GuiCollector(qapp)
+        assert not gc.isenabled()
+        collector.stop()
+        assert gc.isenabled() is state
+    (gc.enable if before else gc.disable)()
+
+
+def test_the_collector_keeps_to_the_thresholds(qapp: QApplication, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Young objects often, all of them only when they grew by a quarter, as Python itself does it."""
+    collector = GuiCollector(qapp)
+    collector.stop()
+    young = [0]
+    garbage = [0]
+    rounds: list[int] = []
+
+    def collect(generation: int) -> int:
+        rounds.append(generation)
+        return garbage[0]
+
+    python = SimpleNamespace(
+        get_threshold=lambda: (100, 2, 2),
+        get_count=lambda: (young[0], 0, 0),
+        collect=collect,
+        get_objects=lambda: range(10_000),
+    )
+    monkeypatch.setattr(qt_bridge, "gc", python)
+    young[0] = 100
+    collector.check()
+    assert rounds == []  # not above the threshold
+    young[0] = 101
+    for _ in range(4):
+        collector.check()
+    assert rounds == [0, 1, 0, 2]  # 404 objects; nothing is known about the old ones yet
+    rounds.clear()
+    for _ in range(25):
+        collector.check()
+    assert set(rounds) == {0, 1}  # up to now 2424 objects survived, less than a quarter of 10000
+    collector.check()
+    assert rounds[-1] == 2
+    rounds.clear()
+    garbage[0] = young[0]
+    for _ in range(100):
+        collector.check()
+    assert set(rounds) == {0, 1}  # nothing survives: no reason to look at the old objects
+    python.get_threshold = lambda: (0, 2, 2)  # 0: never, as in Python
+    rounds.clear()
+    young[0] = 10**9
+    collector.check()
+    assert rounds == []
+
+
+class Witness:
+    """Stands for a closed dialog; notes the thread that lets go of it last."""
+
+    def __init__(self, ended: list[str], closed: threading.Event) -> None:
+        self.ended = ended
+        self.closed = closed
+
+    def __del__(self) -> None:
+        self.ended.append(threading.current_thread().name)
+
+    def work(self, fail: bool) -> str:
+        self.closed.wait(10)
+        if fail:
+            raise FlipperError("no luck")  # its traceback holds on to self as well
+        return "done"
+
+
+@pytest.mark.parametrize("fail", [False, True], ids=["result", "error"])
+@pytest.mark.parametrize("where", ["device", "net"])
+def test_what_a_task_used_ends_on_the_gui_thread(
+    qtbot: Any, controller: DeviceController, where: str, fail: bool
+) -> None:
+    """Whatever the worker finishes last, a closed dialog is not taken apart on its thread."""
+    _connected(qtbot, controller)
+    pool = NetPool()
+    ended: list[str] = []
+    closed = threading.Event()
+    answers: list[Any] = []
+
+    def submit() -> None:
+        dialog = Witness(ended, closed)
+        if where == "device":
+            controller.submit(lambda _device, _ctx: dialog.work(fail), answers.append, answers.append)
+        else:
+            pool.submit(lambda: dialog.work(fail), answers.append, answers.append)
+
+    submit()
+    closed.set()  # now only the task refers to the dialog
+    time.sleep(0.2)  # the worker is through before the GUI thread looks
+    assert ended == []
+    wait_until(lambda: answers)
+    answers.clear()
+    wait_until(lambda: ended)  # and not only when the next task comes
+    assert ended == [threading.current_thread().name]
+    pool.shutdown()
+
+
+def test_the_collector_looks_more_often_while_objects_come_fast(
+    qapp: QApplication, low_thresholds: tuple[int, int, int]
+) -> None:
+    collector = GuiCollector(qapp)
+    timer = collector.findChild(QTimer)
+    assert timer.interval() == GuiCollector.INTERVAL
+    try:
+        keep = [[] for _ in range(20 * low_thresholds[0])]
+        collector.check()
+        assert timer.interval() == GuiCollector.BUSY_INTERVAL
+        del keep
+        collector.check()
+        assert timer.interval() == GuiCollector.INTERVAL
+    finally:
+        collector.stop()

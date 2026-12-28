@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
+import time
 from collections.abc import Iterator
 from typing import Any
 
@@ -223,10 +224,16 @@ def enabled_buttons(grid: RemoteGrid) -> list[QPushButton]:
 # ------------------------------------------------------------------------------ grid widget
 
 
-def test_grid_places_layout_buttons() -> None:
+@pytest.fixture
+def grid() -> Iterator[RemoteGrid]:
+    widget = RemoteGrid()
+    yield widget
+    widget.deleteLater()
+
+
+def test_grid_places_layout_buttons(grid: RemoteGrid) -> None:
     signals = parse_ir(IR_TEXT)
     pages = place_layout(parse_layout(LAYOUT), signals)
-    grid = RemoteGrid()
     grid.set_pages(pages)
     texts = [b.text() for b in grid.buttons]
     assert texts == ["Power", "Info", "+", "−", "▲", "◀", "▼", "▶", "OK", "?"]
@@ -236,9 +243,8 @@ def test_grid_places_layout_buttons() -> None:
     assert grid.page_count == 1
 
 
-def test_grid_without_layout_lists_signals_on_pages() -> None:
+def test_grid_without_layout_lists_signals_on_pages(grid: RemoteGrid) -> None:
     signals = [IrSignal(f"Button {i}", "parsed", "NEC", "00", f"{i:02X}") for i in range(30)]
-    grid = RemoteGrid()
     grid.set_pages(list_layout(signals))
     assert grid.page_count == 2 and len(grid.buttons) == 30
     assert grid.buttons[29].text() == "Button 29" and grid.buttons[29].index == 29  # type: ignore[attr-defined]
@@ -247,8 +253,7 @@ def test_grid_without_layout_lists_signals_on_pages() -> None:
     assert grid.current_page() == 1 and not grid._next.isEnabled()
 
 
-def test_grid_click_taps_and_long_press_holds() -> None:
-    grid = RemoteGrid()
+def test_grid_click_taps_and_long_press_holds(grid: RemoteGrid) -> None:
     grid.set_pages(place_layout(parse_layout(LAYOUT), parse_ir(IR_TEXT)))
     grid.show()
     events: list[tuple[str, int]] = []
@@ -259,7 +264,9 @@ def test_grid_click_taps_and_long_press_holds() -> None:
     QTest.mouseClick(power, Qt.MouseButton.LeftButton)
     assert events == [("tap", 0)]
     QTest.mousePress(power, Qt.MouseButton.LeftButton)
-    QTest.qWait(HOLD_MS + 150)
+    begin = time.monotonic()
+    wait_until(lambda: len(events) > 1)
+    assert time.monotonic() - begin > HOLD_MS / 1000 * 0.9  # not before it was held
     QTest.mouseRelease(power, Qt.MouseButton.LeftButton)
     assert events[1:] == [("hold", 0), ("release", -1)]
     grid.close()
@@ -320,7 +327,6 @@ def test_wizard_finds_remote_then_buttons_send_and_save(
         "app_start_request",
         "app_load_file_request",
         "app_button_press_release_request",
-        "app_exit_request",
     ]
 
     QTest.mouseClick(wizard.yes_button, Qt.MouseButton.LeftButton)
@@ -337,7 +343,7 @@ def test_wizard_finds_remote_then_buttons_send_and_save(
     fake.rpc_requests.clear()
     info = next(b for b in remote.grid.buttons if b.text() == "Info")
     QTest.mouseClick(info, Qt.MouseButton.LeftButton)
-    wait_until(lambda: not remote.ir_sender.busy and "app_exit_request" in app_requests(fake))
+    wait_until(lambda: not remote.ir_sender.busy and "app_button_press_release_request" in app_requests(fake))
     load = next(r for r in fake.rpc_requests if r.WhichOneof("content") == "app_load_file_request")
     press = next(r for r in fake.rpc_requests if r.WhichOneof("content") == "app_button_press_release_request")
     assert load.app_load_file_request.path == "/ext/infrared/temp/Samsung_TV.ir"
@@ -351,9 +357,9 @@ def test_wizard_finds_remote_then_buttons_send_and_save(
     wait_until(lambda: "app_button_press_request" in app_requests(fake))
     assert remote.grid.isEnabled()  # a hold keeps the grid enabled
     QTest.mouseRelease(power, Qt.MouseButton.LeftButton)
-    wait_until(lambda: not remote.ir_sender.busy and "app_exit_request" in app_requests(fake))
-    assert "app_button_release_request" in app_requests(fake)
-    wait_until(lambda: fake.running_app is None)
+    wait_until(lambda: not remote.ir_sender.busy and "app_button_release_request" in app_requests(fake))
+    assert app_requests(fake) == ["app_button_press_request", "app_button_release_request"]  # the app was still open
+    assert fake.running_app == "Infrared"
 
     names = iter(["bad/name", "Living room"])
     monkeypatch.setattr(tools_common, "ask_text", lambda *_a: next(names))
@@ -365,6 +371,8 @@ def test_wizard_finds_remote_then_buttons_send_and_save(
     assert harness.notes[-1] == "Remote saved as Living room"
     QTest.mouseClick(remote.archive_button, Qt.MouseButton.LeftButton)
     assert harness.navigated == ["archive"]
+    remote._leave()
+    wait_until(lambda: fake.running_app is None)
 
 
 def test_wizard_answers_back_and_no_match(page: ToolsPage, library: Library, fake: Any) -> None:
@@ -455,13 +463,12 @@ def test_hold_without_stored_consent_asks_then_sends_once(
     fake.rpc_requests.clear()
     QTest.mousePress(power, Qt.MouseButton.LeftButton)
     QTest.qWait(HOLD_MS + 100)
-    wait_until(lambda: not remote.ir_sender.busy and "app_exit_request" in app_requests(fake))
+    wait_until(lambda: not remote.ir_sender.busy and "app_button_press_release_request" in app_requests(fake))
     assert not remote.ir_sender.holding
     assert app_requests(fake) == [
         "app_start_request",
         "app_load_file_request",
         "app_button_press_release_request",
-        "app_exit_request",
     ]
 
 
@@ -668,8 +675,7 @@ def test_icon_files_avoid_windows_reserved_names() -> None:
     assert icon_path("AUX") is not None
 
 
-def test_grid_cells_follow_the_available_space() -> None:
-    grid = RemoteGrid()
+def test_grid_cells_follow_the_available_space(grid: RemoteGrid) -> None:
     pages = place_layout(parse_layout(LAYOUT), parse_ir(IR_TEXT))
     grid.set_pages(pages)
     rows = max(item.y + item.height for page in pages for item in page)  # empty rows below are not drawn
@@ -688,10 +694,10 @@ def test_grid_cells_follow_the_available_space() -> None:
     grid.set_sending(None)
     assert not any(b.sending for b in grid.buttons)
     area.close()
+    area.deleteLater()
 
 
-def test_enter_on_a_focused_grid_button_taps_it() -> None:
-    grid = RemoteGrid()
+def test_enter_on_a_focused_grid_button_taps_it(grid: RemoteGrid) -> None:
     grid.set_pages(place_layout(parse_layout(LAYOUT), parse_ir(IR_TEXT)))
     grid.show()
     tapped: list[int] = []
@@ -747,3 +753,118 @@ def test_wizard_no_signal_error_leaves_only_start_over(page: ToolsPage, library:
     for widget in (wizard.test_button, wizard.skip_button, wizard.yes_button, wizard.no_button):
         assert not widget.isVisibleTo(wizard)
     assert wizard.retry_button.isVisibleTo(wizard) and wizard.retry_button.text() == "Start over"
+
+
+def test_brand_search_by_keyboard(page: ToolsPage) -> None:
+    open_brands(page)
+    brands = page.remotes.brands
+    brands.search.setFocus()
+    QTest.keyClicks(brands.search, "sam")
+    QTest.keyClick(brands.search, Qt.Key.Key_Escape)  # clears first, and does not go back
+    assert brands.search.text() == "" and page.remotes.stack.currentWidget() is brands
+    brands.search.setFocus()
+    QTest.keyClicks(brands.search, "sam")
+    QTest.keyClick(brands.search, Qt.Key.Key_Down)
+    picked = brands.selected()
+    assert picked is not None and picked.name == "Samsung"  # not the letter above it
+    QTest.keyClick(brands.list, Qt.Key.Key_Up)
+    assert brands.search.hasFocus()
+    QTest.keyClick(brands.search, Qt.Key.Key_Return)
+    assert page.remotes.stack.currentWidget() is page.remotes.wizard
+
+
+# ------------------------------------------------------------------------------ leaving with a signal that waits
+
+
+def _wait_behind_another_job(harness: Harness) -> threading.Event:
+    """Keep the device worker busy with a job until the event is set (a file copy, for example)."""
+    gate, started = threading.Event(), threading.Event()
+
+    def other(_device: Any, _ctx: Any) -> None:
+        started.set()
+        gate.wait(10)
+
+    harness.controller.submit(other)
+    assert started.wait(5)
+    return gate
+
+
+@pytest.mark.parametrize("way", ["back", "sidebar"])
+def test_a_tap_that_waits_is_not_sent_after_the_screen_was_left(
+    page: ToolsPage, harness: Harness, fake: Any, way: str
+) -> None:
+    remote = page.remotes.remote
+    page.remotes._open_remote(IrFile(**SAMSUNG), "Samsung_TV", page.remotes.brands)
+    wait_until(lambda: remote.temp_path is not None and remote.grid.isEnabled())
+    gate = _wait_behind_another_job(harness)
+    try:
+        remote._tap(0)
+        assert remote.ir_sender.busy
+        if way == "back":
+            remote._leave()
+        else:
+            page.hide()
+        assert not remote.ir_sender.busy  # nothing waits any more: the buttons are free at the next visit
+        assert remote.ir_sender.sending_index is None
+        fake.rpc_requests.clear()
+    finally:
+        gate.set()
+    harness.controller.submit(lambda _device, _ctx: None).wait(5)
+    QTest.qWait(20)
+    assert app_requests(fake) == [] and fake.infrared_sent == []
+    assert not remote.message.is_error
+
+
+def test_a_hold_that_waits_is_not_sent_after_the_screen_was_left(page: ToolsPage, harness: Harness, fake: Any) -> None:
+    IR_CONFIRMED.set(harness.settings, True)
+    remote = page.remotes.remote
+    page.remotes._open_remote(IrFile(**SAMSUNG), "Samsung_TV", page.remotes.brands)
+    wait_until(lambda: remote.temp_path is not None and remote.grid.isEnabled())
+    gate = _wait_behind_another_job(harness)
+    try:
+        remote._hold(0)
+        assert remote.ir_sender.holding
+        page.hide()
+        assert not remote.ir_sender.busy
+        fake.rpc_requests.clear()
+    finally:
+        gate.set()
+    harness.controller.submit(lambda _device, _ctx: None).wait(5)
+    QTest.qWait(20)
+    assert app_requests(fake) == []
+
+
+def test_a_new_tap_after_a_withdrawn_one_is_sent_once(page: ToolsPage, harness: Harness, fake: Any) -> None:
+    remote = page.remotes.remote
+    page.remotes._open_remote(IrFile(**SAMSUNG), "Samsung_TV", page.remotes.brands)
+    wait_until(lambda: remote.temp_path is not None and remote.grid.isEnabled())
+    gate = _wait_behind_another_job(harness)
+    try:
+        remote._tap(0)
+        page.hide()
+        page.show()
+        remote._tap(2)
+        assert remote.ir_sender.sending_index == 2
+    finally:
+        gate.set()
+    wait_until(lambda: not remote.ir_sender.busy)
+    presses = [r for r in fake.rpc_requests if r.WhichOneof("content") == "app_button_press_release_request"]
+    assert [r.app_button_press_release_request.index for r in presses] == [2]
+
+
+def test_the_test_signal_of_the_wizard_is_withdrawn_too(page: ToolsPage, harness: Harness, fake: Any) -> None:
+    open_brands(page)
+    select_brand(page, "Samsung")
+    page.remotes.brands.wizard_button.click()
+    wizard = page.remotes.wizard
+    wait_until(lambda: wizard.test_button.isVisibleTo(wizard) and wizard.test_button.isEnabled())
+    gate = _wait_behind_another_job(harness)
+    try:
+        wizard.test_button.click()
+        assert wizard.ir_sender.busy
+        wizard._go_back()
+        fake.rpc_requests.clear()
+    finally:
+        gate.set()
+    harness.controller.submit(lambda _device, _ctx: None).wait(5)
+    assert app_requests(fake) == [] and remotes.TEMP_SIGNAL_PATH not in fake.fs

@@ -4,8 +4,10 @@ Port of the Android file manager (MIT, ``components/filemngr``) with the desktop
 features-device §5.5: no 10 MB listing limit, folders upload and download with everything in
 them, drag and drop from the computer, a path bar, "Save to folder" instead of the share sheet.
 Every device call is a job on the device worker (:mod:`bflipper.core.filemanager`); one
-operation runs at a time and long ones show progress with Cancel. Deleting, replacing files and
-moving ask first.
+operation runs at a time and long ones show progress with Cancel. Deleting and replacing files
+ask first. A transfer that ends while the page is hidden gives a notice in the window or the tray.
+Apps, scripts, keys and Bad USB scripts can be opened on the Flipper itself
+(:mod:`bflipper.core.launch`); a double click on an app offers that instead of the text editor.
 
 What the list area shows follows from three things only, never from what was shown last: the
 connection status delivered last (``_status``), whether the folder was listed (``_loaded``)
@@ -25,6 +27,7 @@ from typing import Any
 from PySide6.QtCore import QStandardPaths, Qt
 from PySide6.QtGui import QAction, QKeySequence, QShowEvent
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QHBoxLayout,
@@ -35,36 +38,33 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from bflipper.core import filemanager
+from bflipper.core import filemanager, flipperfs
 from bflipper.core.connection import ConnectionState, Status
 from bflipper.core.errors import NotConnected, UnsupportedFirmware
-from bflipper.core.filemanager import Entry, MoveResult, Sort
+from bflipper.core.filemanager import Entry, MoveResult, Sort, UploadPlan
+from bflipper.core.flipperfs import internal_on_sd
+from bflipper.core.launch import BLUETOOTH_ONLY_TEXT, LaunchKind, LaunchTarget, launch_target
 from bflipper.core.worker import Job, JobContext
 from bflipper.flipper.device import FlipperDevice
-from bflipper.flipper.errors import FlipperCancelled
-from bflipper.ui.pages import device_common
-from bflipper.ui.pages._base import AppContext, Page, register_page
+from bflipper.flipper.errors import FlipperCancelled, FlipperDisconnected, FlipperStillCopying
+from bflipper.ui import shortcuts
+from bflipper.ui.pages import device_common, files_folders, files_launch
+from bflipper.ui.pages._base import AppContext, Command, Page, ShowFolder, register_page
 from bflipper.ui.pages.device_common import ProgressRow, StatusLine, format_size
 from bflipper.ui.pages.files_editor import EditorDialog
 from bflipper.ui.pages.files_view import ROOT_NAMES, FileList, PathBar, StorageCard, display_name
 from bflipper.ui.theme import Colors
 from bflipper.ui.widgets.layout import label, page_layout
 
-__all__ = ["FilesPage", "download_all"]
+__all__ = ["FilesPage"]
 
 #: Settings namespace of the page.
 NS = "files"
-
-
-def download_all(
-    device: FlipperDevice,
-    ctx: JobContext,
-    paths: list[str],
-    folder: Path,
-    on_file: filemanager.FileFn | None = None,
-) -> list[Path]:
-    """Device job: download every path into ``folder`` (folders with their content)."""
-    return [filemanager.download(device, ctx, path, folder, on_file) for path in paths]
+_LAUNCH_TEXT = "Open on Flipper"
+#: Least and most pixels of the search field; it is as wide as the path beside it allows.
+_SEARCH_WIDTHS = (140, 260)
+#: From this size on a rename or move that copies takes long enough to say why.
+_SLOW_COPY = 512 * 1024
 
 
 @register_page
@@ -81,26 +81,41 @@ class FilesPage(Page):
         self.path = "/"
         self._loaded = False
         self._searching = False
+        self._entries: list[Entry] = []  # what the list shows, in the order it came from the Flipper
+        self._query = ""  # of the search results shown
+        self._item: tuple[int, int, str] | None = None  # the file a transfer is at: number, count, name
         self._job: Job[Any] | None = None
         self._job_text = ""
+        self._quit_text = ""
+        self._open_next = ""  # the folder another page asked for while a job ran
         self._refresh_pending = False
+        self._move_target = ""  # where the last "Move to" went
+        self._lost_text = ""  # a transfer that a lost link ended, until the user has seen it
+        self._launch_job: tuple[files_launch.Launch, Job[Any]] | None = None  # taken back when the page is left
+        self._launch_offer: LaunchTarget | None = None  # what the button beside the result opens
+        self._local: Path | None = None  # the folder on this computer that "Open folder" shows
         self._status = ctx.controller.status
         self.editors: list[EditorDialog] = []
         layout = page_layout(self, self.title)
 
         self.up_button = QPushButton("Up")
-        self.up_button.setToolTip("Parent folder (Alt+Up, Backspace)")
+        self.up_button.setToolTip(shortcuts.with_keys("Parent folder", "files.up", "files.up_in_list"))
         self.up_button.clicked.connect(self.go_up)
         self.path_bar = PathBar()
         self.path_bar.navigate.connect(self.open_folder)
+        self.path_bar.entered.connect(self.open_typed)
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText("Search")
-        self.search_edit.setToolTip("Find files below this folder by name (Ctrl+F). Press Enter to search.")
+        self.search_edit.setToolTip(
+            shortcuts.with_keys("Find files below this folder by name", "files.search")
+            + f". Press {shortcuts.key_name('Return')} to search."
+        )
         self.search_edit.setClearButtonEnabled(True)
-        self.search_edit.setMinimumWidth(140)
-        self.search_edit.setMaximumWidth(260)
+        self.search_edit.setMinimumWidth(_SEARCH_WIDTHS[0])
+        self.search_edit.setMaximumWidth(_SEARCH_WIDTHS[1])
         self.search_edit.returnPressed.connect(self.search)
         self.search_edit.textChanged.connect(self._search_text_changed)
+        self.path_bar.fitted.connect(self._share_top_row)
         top = QHBoxLayout()
         top.addWidget(self.up_button)
         top.addWidget(self.path_bar, 1)
@@ -124,6 +139,8 @@ class FilesPage(Page):
         self.list = FileList()
         self.list.opened.connect(self.open_entry)
         self.list.dropped.connect(self.upload)
+        self.list.sort_requested.connect(self._sort_requested)
+        self.list.set_sort(self._sort)
         self.list.itemSelectionChanged.connect(self._update_actions)
         self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.list.customContextMenuRequested.connect(self._context_menu)
@@ -134,8 +151,26 @@ class FilesPage(Page):
         self.progress = ProgressRow()
         self.status = StatusLine(ctx.theme)
         self.storage = label("", "muted")
+        self.folder_button = QPushButton("Open folder")
+        self.folder_button.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+        self.folder_button.clicked.connect(self._open_local)
+        self.folder_button.setVisible(False)
+        self.launch_button = QPushButton(_LAUNCH_TEXT)
+        self.launch_button.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+        self.launch_button.clicked.connect(self._launch_offered)
+        self.launch_button.setVisible(False)
+        self.remote_button = QPushButton("Remote control")
+        self.remote_button.setToolTip("Use the Flipper from here, for example to close the open app")
+        self.remote_button.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+        self.remote_button.clicked.connect(ctx.show_remote)
+        self.remote_button.setVisible(False)
+        result = QHBoxLayout()
+        result.addWidget(self.status, 1)
+        result.addWidget(self.launch_button)
+        result.addWidget(self.remote_button)
+        result.addWidget(self.folder_button)
         layout.addWidget(self.progress)
-        layout.addWidget(self.status)
+        layout.addLayout(result)
         bottom = QHBoxLayout()
         bottom.addWidget(self.storage, 1)
         bottom.addWidget(self.hidden_box)
@@ -152,19 +187,26 @@ class FilesPage(Page):
 
     # ------------------------------------------------------------------ building
 
+    def _share_top_row(self, needed: int) -> None:
+        """The search field gives way to a path that needs ``needed`` pixels (a large font, a small window)."""
+        both = self.path_bar.width() + self.search_edit.width()
+        self.search_edit.setMaximumWidth(max(_SEARCH_WIDTHS[0], min(_SEARCH_WIDTHS[1], both - needed)))
+
     def _build_actions(self) -> dict[str, QAction]:
         specs: list[tuple[str, str, Callable[[], None], QKeySequence | None]] = [
-            ("open", "Open", self.open_selected, QKeySequence(Qt.Key.Key_Return)),
-            ("refresh", "Refresh", self.refresh, QKeySequence(QKeySequence.StandardKey.Refresh)),
-            ("new_folder", "New folder...", self.new_folder, QKeySequence(QKeySequence.StandardKey.New)),
+            ("open", "Open", self.open_selected, shortcuts.first("files.open")),
+            ("open_on_flipper", _LAUNCH_TEXT, self.launch_selected, shortcuts.first("files.launch")),
+            ("refresh", "Refresh", self.refresh, shortcuts.first("files.refresh")),
+            ("new_folder", "New folder...", self.new_folder, shortcuts.first("files.new_folder")),
             ("new_file", "New file...", self.new_file, None),
             ("upload", "Upload files...", self.upload_files, None),
             ("upload_folder", "Upload folder...", self.upload_folder, None),
             ("download", "Download...", self.download, None),
             ("edit", "Edit", self.edit, None),
-            ("rename", "Rename...", self.rename, QKeySequence(Qt.Key.Key_F2)),
+            ("rename", "Rename...", self.rename, shortcuts.first("files.rename")),
             ("move", "Move to...", self.move_to, None),
-            ("delete", "Delete...", self.delete, QKeySequence(QKeySequence.StandardKey.Delete)),
+            ("delete", "Delete...", self.delete, shortcuts.first("files.delete")),
+            ("copy_path", "Copy path", self.copy_path, shortcuts.first("files.copy_path")),
         ]
         actions: dict[str, QAction] = {}
         for key, text, slot, shortcut in specs:
@@ -174,6 +216,7 @@ class FilesPage(Page):
                 action.setShortcut(shortcut)
                 action.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
             actions[key] = action
+        actions["open_on_flipper"].setShortcuts(shortcuts.sequences("files.launch"))
         return actions
 
     def _build_shortcuts(self) -> None:
@@ -181,24 +224,33 @@ class FilesPage(Page):
         for key in ("new_folder", "refresh"):  # not Del or Enter: they belong to the search box there
             self.addAction(self.file_actions[key])
         up = QAction("Up", self)
-        up.setShortcut(QKeySequence(Qt.Key.Key_Backspace))
+        up.setShortcut(shortcuts.first("files.up_in_list"))
         up.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         up.triggered.connect(self._up_key)
         self.list.addAction(up)
         alt_up = QAction("Up", self)
-        alt_up.setShortcut(QKeySequence("Alt+Up"))
+        alt_up.setShortcut(shortcuts.first("files.up"))
         alt_up.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         alt_up.triggered.connect(self._up_key)
         self.addAction(alt_up)
         find = QAction("Search", self)
-        find.setShortcut(QKeySequence(QKeySequence.StandardKey.Find))
+        find.setShortcut(shortcuts.first("files.search"))
         find.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         find.triggered.connect(self._focus_search)
         self.addAction(find)
+        type_path = QAction("Type a path", self)
+        type_path.setShortcut(shortcuts.first("files.type_path"))
+        type_path.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        type_path.triggered.connect(self._type_path)
+        self.addAction(type_path)
 
     def _up_key(self) -> None:
         if self.up_button.isEnabled():
             self.go_up()
+
+    def _type_path(self) -> None:
+        if self.path_bar.isEnabled():
+            self.path_bar.edit_path()
 
     def _focus_search(self) -> None:
         if self.search_edit.isEnabled():
@@ -213,12 +265,13 @@ class FilesPage(Page):
             ("new_folder", "New folder...", ()),
             ("download", "Download...", ()),
             ("delete", "Delete...", ()),
-            ("more", "More", ("edit", "rename", "move", "refresh")),
+            ("more", "More", ("open_on_flipper", "edit", "rename", "move", "refresh")),
         ):
             button = QPushButton(text)
             button.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
             if menu_keys:
                 menu = QMenu(button)
+                menu.setToolTipsVisible(True)  # why "Open on Flipper" is off
                 for menu_key in menu_keys:
                     menu.addAction(self.file_actions[menu_key])
                 button.setMenu(menu)
@@ -227,19 +280,27 @@ class FilesPage(Page):
             self.buttons[key] = button
             row.addWidget(button)
         self.buttons["upload"].setProperty("primary", True)
-        self.buttons["new_folder"].setToolTip("Create a folder here (Ctrl+N)")
-        self.buttons["delete"].setToolTip("Delete the selected files and folders (Del)")
+        self.buttons["new_folder"].setToolTip(shortcuts.with_keys("Create a folder here", "files.new_folder"))
+        self.buttons["delete"].setToolTip(shortcuts.with_keys("Delete the selected files and folders", "files.delete"))
         row.addStretch(1)
         self.hidden_box = QCheckBox("Show hidden")
         self.hidden_box.setToolTip("Show files and folders whose name starts with a dot")
         self.hidden_box.setChecked(bool(self.ctx.settings.get(NS, "show_hidden", False)))
         self.hidden_box.toggled.connect(self._hidden_toggled)
         self.sort_box = QComboBox()
-        self.sort_box.addItem("Flipper order", Sort.DEFAULT.value)
-        self.sort_box.addItem("Largest first", Sort.SIZE.value)
-        self.sort_box.setCurrentIndex(max(0, self.sort_box.findData(self.ctx.settings.get(NS, "sort", "default"))))
+        for text, sort in (
+            ("Name", Sort.NAME),
+            ("Name, Z to A", Sort.NAME_REVERSED),
+            ("Largest first", Sort.SIZE),
+            ("Smallest first", Sort.SIZE_REVERSED),
+            ("Card order", Sort.DEFAULT),
+        ):
+            self.sort_box.addItem(text, sort.value)
+        self.sort_box.setCurrentIndex(
+            max(0, self.sort_box.findData(self.ctx.settings.get(NS, "sort", Sort.NAME.value)))
+        )
         self.sort_box.currentIndexChanged.connect(self._sort_changed)
-        self.sort_box.setToolTip("Sort order")
+        self.sort_box.setToolTip("Sort order. Card order is how the files are stored on the SD card.")
         return row
 
     # ------------------------------------------------------------------ state
@@ -248,6 +309,11 @@ class FilesPage(Page):
     def busy(self) -> bool:
         """``True`` while a file operation runs."""
         return self._job is not None
+
+    def busy_reason(self) -> str:
+        if self.busy and self._quit_text:
+            return self._quit_text
+        return next((f"Saving {name}" for dialog in self.editors if (name := dialog.saving)), "")
 
     def _connected(self) -> bool:
         return self._status.is_connected
@@ -260,13 +326,18 @@ class FilesPage(Page):
                 # Hidden or not: the notice of the earlier state must not outlive that state.
                 self._show_waiting()
                 if self.isVisible():
-                    self.refresh()
+                    self._first_listing()
         else:
             self._loaded = False
             self._refresh_pending = False
+            self._open_next = ""
             self._leave_search(clear_query=True)
+            self._entries = []
             self.list.clear()
-            self.status.clear_message()
+            self._clear_result()
+            if status.can_connect:
+                self._lost_text = ""  # the user ended it: nothing tries to get the link back
+            self.status.show_error(self._lost_text)
             notice = self.ctx.unavailable("see its files", status)
             if notice is not None:
                 button, action = self.ctx.notice_button(notice)
@@ -276,12 +347,20 @@ class FilesPage(Page):
         self._show_storage()
         self._update_actions()
 
+    def _first_listing(self) -> None:
+        """List the folder on a new link; why the last transfer ended stays on the page."""
+        self.refresh()
+        if self._lost_text:
+            self.status.show_error(self._lost_text)
+            self._lost_text = ""
+
     def _on_exclusive(self, _reason: str) -> None:
         """A firmware update started or ended: what a waiting job and the empty list say changes with it."""
         self._on_status(self._status)
 
     def _on_info(self, _info: object) -> None:
         self._show_storage()
+        self._update_actions()  # the link is known now: Bad USB opens over Bluetooth only
 
     def _show_waiting(self) -> None:
         """Connected, folder not listed yet: say what the page waits for.
@@ -301,11 +380,9 @@ class FilesPage(Page):
 
     def _leave_search(self, *, clear_query: bool = False) -> None:
         """The list no longer shows search results: the search box must not keep their query."""
-        if self._searching or clear_query:
-            self.search_edit.blockSignals(True)
+        searching, self._searching = self._searching, False  # first: clearing the box ends a search
+        if searching or clear_query:
             self.search_edit.clear()
-            self.search_edit.blockSignals(False)
-        self._searching = False
 
     def _on_theme(self, colors: Colors) -> None:
         self.list.set_colors(colors)
@@ -315,11 +392,55 @@ class FilesPage(Page):
     def on_show(self) -> None:
         if self._connected() and not self._loaded:
             self._show_waiting()
-            self.refresh()
+            self._first_listing()
 
     def showEvent(self, event: QShowEvent) -> None:  # noqa: N802 - Qt API
         super().showEvent(event)
         self.on_show()  # also when the window comes back from the tray, which is no page change
+
+    def open_action(self, action: object) -> bool:
+        """Show the folder another page points to (:class:`ShowFolder`), after the running job if there is one."""
+        if not isinstance(action, ShowFolder):
+            return False
+        if self.busy:
+            self._open_next = action.path
+        else:
+            self._leave_search(clear_query=True)
+            self.open_folder(action.path)
+        return True
+
+    def commands(self) -> list[Command]:
+        """What the page does with the selected file on the Flipper. Quick open starts nothing without a question."""
+        target = self._launch_target()
+        reason = files_launch.blocked(self.ctx, self._status, target) if target is not None else ""
+        if self.busy:
+            reason = "Wait until the file operation is done."
+        script = target is not None and target.kind is LaunchKind.SCRIPT
+        pick = self.ctx.unavailable("open files on it", self._status)
+        nothing = pick.line if pick is not None else "Select {} on the Files page first."
+        return [
+            Command(
+                _LAUNCH_TEXT,
+                functools.partial(self.launch_selected, ask=True),
+                detail=target.name if target is not None else "",
+                keywords="start run app fap script js bad usb",
+                disabled=reason or ("" if target is not None else nothing.format("an app, a script or a key")),
+                shortcut="files.launch",
+            ),
+            Command(
+                "Edit a script, then save and run it",
+                self.edit,
+                detail=target.name if target is not None and script else "",
+                keywords="js javascript editor",
+                disabled=reason or ("" if script else nothing.format("a .js file")),
+            ),
+        ]
+
+    def on_hide(self) -> None:
+        """Another page is shown: a file that has not begun to open on the Flipper does not open any more."""
+        if self._launch_job is not None:
+            launch, job = self._launch_job
+            launch.take_back(job)
 
     def shutdown(self) -> None:
         if self._job is not None:
@@ -343,11 +464,13 @@ class FilesPage(Page):
             "rename": connected and len(selected) == 1 and movable,
             "move": connected and movable,
             "delete": connected and movable,
+            "copy_path": bool(selected),
         }
         for key, value in enabled.items():
             self.file_actions[key].setEnabled(value)
             if key in self.buttons:
                 self.buttons[key].setEnabled(value)
+        self._update_launch()
         self.buttons["more"].setEnabled(connected)
         self.up_button.setEnabled(connected and self.path != "/")
         self.path_bar.setEnabled(connected)
@@ -355,18 +478,37 @@ class FilesPage(Page):
         self.cards.setEnabled(connected)
         self.list.drops_enabled = enabled["upload"]
 
+    def _update_launch(self) -> None:
+        """ "Open on Flipper" shows for one file an app on the Flipper can open, and says why it is off."""
+        action = self.file_actions["open_on_flipper"]
+        target = self._launch_target()
+        reason = files_launch.blocked(self.ctx, self._status, target) if target is not None else ""
+        only_bluetooth = target is not None and target.needs_bluetooth and reason == BLUETOOTH_ONLY_TEXT
+        action.setVisible(target is not None)
+        action.setEnabled(target is not None and not reason and not self.busy)
+        action.setText(f"{_LAUNCH_TEXT} (Bluetooth only)" if only_bluetooth else _LAUNCH_TEXT)
+        action.setToolTip(reason or "Open this file with its app on the Flipper")
+        offer = self._launch_offer
+        self.launch_button.setEnabled(
+            offer is not None and not self.busy and not files_launch.blocked(self.ctx, self._status, offer)
+        )
+
     def _show_storage(self) -> None:
         # Only of the Flipper that is connected now: nothing about storage while the list says "No Flipper".
         info = self.ctx.controller.device_info if self._connected() else None
+        on_card = info is not None and internal_on_sd(info.storage)
         at_root = self.path == "/" and self._connected() and self._loaded
         self.cards.setVisible(at_root)
         if at_root:
             for root, storage_card in self.storage_cards.items():
                 known = info is not None and root in info.storage
-                storage_card.set_space(info.storage.get(root) if info is not None else None, known=known)
+                space = info.storage.get(root) if info is not None else None
+                storage_card.set_space(space, known=known, on_card=on_card and root == "/int")
         root = "/" + self.path.strip("/").split("/", 1)[0] if self.path != "/" else ""
         space = info.storage.get(root) if info is not None and root else None
-        if space:
+        if on_card and root == "/int":
+            self.storage.setText(f"{display_name(root)}: on the SD card")
+        elif space:
             free, total = format_size(space["free"]), format_size(space["total"])
             self.storage.setText(f"{display_name(root)}: {free} free of {total}")
         else:
@@ -382,13 +524,24 @@ class FilesPage(Page):
         *,
         cancellable: bool = False,
         progress: bool = False,
+        changes: bool = False,
+        action: str = "",
+        quit_text: str = "",
         on_error: Callable[[BaseException], None] | None = None,
     ) -> None:
-        """Run one device job with the progress row; errors show in the status line (or ``on_error``)."""
+        """Run one device job with the progress row; errors show in the status line (or ``on_error``).
+
+        A job that ``changes`` files may have done a part of its work when it fails or is
+        cancelled, so the list and the free space are read again then. ``action`` ("upload") is
+        for the error text of a transfer: "Could not upload Gate.sub (3 of 12): ...". ``quit_text``
+        is the :meth:`busy_reason` of a job that quitting would cut off half way.
+        """
         if self.busy or not self._connected():
             return
-        self.status.clear_message()
+        self._item = None
+        self._clear_result()
         self._job_text = text
+        self._quit_text = quit_text
         self.progress.start(self.ctx.waiting_text(text, self._status), self._cancel if cancellable else None)
 
         def done(result: Any) -> None:
@@ -398,18 +551,30 @@ class FilesPage(Page):
 
         def failed(exc: BaseException) -> None:
             self._finish()
+            if action and isinstance(exc, FlipperDisconnected) and self._link_lost(exc):
+                self._lost_text = self._lost_link_text(action)
+                self._announce(self._lost_text, error=True)
+                self._on_status(self._status)
+                return
             if isinstance(exc, NotConnected | UnsupportedFirmware) or not self._connected():
                 # The link went away under the job (it was still queued, or was cancelled by the
                 # disconnect). That is not a folder or file error: the connection state is shown.
                 self._on_status(self._status)
                 return
-            if isinstance(exc, FlipperCancelled):
-                self.status.show_info("Cancelled.")
-                self.refresh()
-            elif on_error is not None:
+            if on_error is not None and not isinstance(exc, FlipperCancelled):
                 on_error(exc)
             else:
-                self.status.show_error(filemanager.describe_error(exc))
+                text = self._failure_text(exc, action)
+                if isinstance(exc, FlipperStillCopying):
+                    self._wait_for_copy()
+                elif changes:
+                    self._reload()
+                if isinstance(exc, FlipperCancelled):
+                    self.status.show_info(text)  # after the listing started, which clears the line
+                else:
+                    self.status.show_error(text)
+                    if action:
+                        self._announce(text, error=True)
             self._after_job()
 
         self._job = self.ctx.controller.submit(
@@ -417,8 +582,79 @@ class FilesPage(Page):
         )
         self._update_actions()
 
+    def _wait_for_copy(self) -> None:
+        """The Flipper copies on and answers nothing meanwhile: list again only once it is done."""
+
+        def copied(_result: None) -> None:
+            self._reload()
+            self.status.show_info("The Flipper is done.")
+
+        self._run(
+            "Waiting until the Flipper is done",
+            lambda device, _ctx: flipperfs.wait_until_copied(device),
+            copied,
+            cancellable=True,
+        )
+
+    def _copy_text(self, text: str, entries: list[Entry]) -> str:
+        """``text`` of a rename or move, and why it can take long: most firmware copies the data for it."""
+        info = self.ctx.controller.device_info
+        large = any(entry.is_dir or entry.size >= _SLOW_COPY for entry in entries)
+        if info is None or not large or flipperfs.fork_renames_in_place(info.fork, info.api):
+            return text
+        return f"{text} (the Flipper copies the data, this can take a while)"
+
+    def _link_lost(self, exc: FlipperDisconnected) -> bool:
+        """``True`` when the link broke under the running job, ``False`` when the user ended it."""
+        return not isinstance(exc, NotConnected) and not self.ctx.controller.status.can_connect
+
+    def _lost_link_text(self, action: str) -> str:
+        where = ""
+        if self._item is not None:
+            index, count, name = self._item
+            where = f" at {name}" + (f" ({index} of {count})" if count > 1 else "")
+        text = f"The {action} stopped{where}: the connection to the Flipper was lost."
+        return f"{text} That file may be incomplete on the Flipper." if action == "upload" and where else text
+
+    def _clear_result(self) -> None:
+        """Nothing is said about the last job any more."""
+        self.status.clear_message()
+        self._local = None
+        self._launch_offer = None
+        for button in (self.folder_button, self.launch_button, self.remote_button):
+            button.setVisible(False)
+
+    def _announce(self, text: str, *, error: bool = False) -> None:
+        """Tell about a transfer that ended while the user looks at another page or at no window at all."""
+        if self.isVisible() and not self.window().isMinimized():
+            return
+        if self._local is not None:
+            self.ctx.notify(text, "Open folder", functools.partial(self._open, self._local))
+        elif self._launch_offer is not None:
+            self.ctx.notify(text, _LAUNCH_TEXT, functools.partial(self._launch_from_notice, self._launch_offer))
+        else:
+            self.ctx.notify(text, "Show", lambda: self.ctx.navigate(self.section), error=error)
+
+    def _open_local(self) -> None:
+        if self._local is not None:
+            self._open(self._local)
+
+    def _open(self, folder: Path) -> None:
+        if not device_common.open_folder(folder):
+            self.status.show_error(f"Could not open {folder}.")
+
+    def _failure_text(self, exc: BaseException, action: str) -> str:
+        """What to say about a job that ended with ``exc``; a transfer names the file it was at."""
+        if isinstance(exc, FlipperCancelled):
+            return "Cancelled."
+        text = filemanager.describe_error(exc)
+        if self._item is None or not action:
+            return text
+        index, count, name = self._item
+        return f"Could not {action} {name}{f' ({index} of {count})' if count > 1 else ''}: {text}"
+
     def _finish(self) -> None:
-        self._job = None
+        self._job = self._launch_job = None
         self.progress.finish()
         self._update_actions()
 
@@ -433,15 +669,14 @@ class FilesPage(Page):
             self._on_status(self._status)  # whatever the callback drew, the connection state wins
         elif self.busy:
             return
+        elif self._open_next:
+            path, self._open_next = self._open_next, ""
+            self.open_folder(path)
         elif not self._loaded:
             self._refresh_pending = False
             self._on_status(self._status)  # shows what the page waits for and lists when visible
         elif self._refresh_pending:
-            self._refresh_pending = False
-            if self._searching:
-                self.search()
-            else:
-                self.refresh()
+            self.refresh()
 
     def _cancel(self) -> None:
         if self._job is not None:
@@ -450,20 +685,32 @@ class FilesPage(Page):
     # ------------------------------------------------------------------ navigation
 
     def refresh(self) -> None:
-        """List the current folder again."""
-        self.open_folder(self.path)
+        """List the current folder again, or search again while search results are shown."""
+        if self._searching:
+            self._search(self._query)
+        else:
+            self.open_folder(self.path)
+
+    def _reload(self, select: str | None = None) -> None:
+        """After a change on the Flipper: show it, in the folder or in the search results, and the free space."""
+        self.ctx.controller.refresh_info()
+        if self._searching:
+            self._search(self._query, select=select, quiet=True)
+        else:
+            self.open_folder(self.path, select=select)
 
     def open_folder(self, path: str, *, select: str | None = None) -> None:
         """Show the folder ``path``."""
         show_hidden = self.hidden_box.isChecked()
-        sort = Sort(self.sort_box.currentData())
 
         def listed(entries: list[Entry]) -> None:
+            same = self._loaded and path == self.path and not self._searching
             self.path = path
             self._loaded = True
             self._leave_search()
             self.path_bar.set_path(path)
-            self.list.show_entries(entries)
+            self._entries = entries
+            self._show_entries(keep=same)
             if select:
                 self.list.select_path(select)
             if not entries:
@@ -482,6 +729,7 @@ class FilesPage(Page):
             self._loaded = True
             self._leave_search()
             self.path_bar.set_path(path)
+            self._entries = []
             self.list.clear()
             retry = functools.partial(self.open_folder, path)
             if filemanager.is_storage_missing(exc):
@@ -499,13 +747,61 @@ class FilesPage(Page):
             self._update_actions()
 
         if not self.busy:
-            self._refresh_pending = False  # this listing uses the current "Show hidden" and sort order
+            self._refresh_pending = False  # this listing uses the current "Show hidden"
         self._run(
             "Loading",
-            functools.partial(_list, path=path, show_hidden=show_hidden, sort=sort),
+            functools.partial(_list, path=path, show_hidden=show_hidden),
             listed,
             on_error=failed,
         )
+
+    @property
+    def _sort(self) -> Sort:
+        return Sort(self.sort_box.currentData())
+
+    def _show_entries(self, *, keep: bool = False) -> None:
+        """Fill the list with the folder's entries or the search results, in the chosen order."""
+        sort = self._sort if self.path != "/" else Sort.DEFAULT
+        base = self.path if self._searching else None
+        self.list.show_entries(filemanager.sort_entries(self._entries, sort), base=base, keep=keep)
+
+    def open_typed(self, text: str) -> None:
+        """Open a path the user typed. A file is shown in its folder; a wrong path stays in the field."""
+        path = "/" + text.strip().strip("/")
+        if path == "/any" or path.startswith("/any/"):
+            path = "/ext" + path[4:]
+
+        def wrong(problem: str) -> None:
+            self.path_bar.edit_path(text)
+            self.status.show_error(problem)
+
+        def found(stat: dict[str, Any] | None) -> None:
+            if stat is None:
+                wrong(f"There is no file or folder {path}.")
+                return
+            self.list.setFocus()
+            if stat["type"] == "dir":
+                self.open_folder(path)
+            else:
+                self.open_folder(filemanager.parent_of(path), select=path)
+
+        if path in ("/", *ROOT_NAMES):
+            found({"type": "dir"})
+        elif path.split("/")[1] not in ("ext", "int"):
+            wrong("A path starts with /ext (SD card) or /int (internal storage).")
+        else:
+            self._run(
+                "Loading",
+                lambda device, _ctx: device.storage_stat(path),
+                found,
+                on_error=lambda exc: wrong(filemanager.describe_error(exc)),
+            )
+
+    def copy_path(self) -> None:
+        """Put the paths of the selected entries on the clipboard, one per line."""
+        selected = self.list.selected_entries()
+        if selected:
+            QApplication.clipboard().setText("\n".join(entry.path for entry in selected))
 
     def go_up(self) -> None:
         """Show the parent folder."""
@@ -513,16 +809,85 @@ class FilesPage(Page):
             self.open_folder(filemanager.parent_of(self.path), select=self.path)
 
     def open_entry(self, entry: Entry | None) -> None:
-        """Open a folder, or edit a file (not while another file operation runs)."""
+        """Open a folder, offer to start an app on the Flipper, or edit any other file.
+
+        Nothing opens while another file operation runs.
+        """
         if entry is None or self.busy:
             return
         if entry.is_dir:
-            self.search_edit.blockSignals(True)
-            self.search_edit.clear()
-            self.search_edit.blockSignals(False)
+            self._leave_search(clear_query=True)
             self.open_folder(entry.path)
+        elif (target := launch_target(entry.path)) is not None and target.kind is LaunchKind.APP:
+            self._launch(target, ask=True)  # a program: there is no text in it to edit
         else:
             self._edit_path(entry.path)
+
+    # ------------------------------------------------------------------ open on the Flipper
+
+    def _launch_target(self) -> LaunchTarget | None:
+        """What opens the selected file on the Flipper; ``None`` when nothing does or it is not one file."""
+        selected = self.list.selected_entries()
+        return launch_target(selected[0].path) if len(selected) == 1 and not selected[0].is_dir else None
+
+    def launch_selected(self, *, ask: bool = False) -> None:
+        """Open the selected file with its app on the Flipper; with ``ask`` always after a question."""
+        target = self._launch_target()
+        if target is not None:
+            self._launch(target, ask=ask)
+
+    def _launch(self, target: LaunchTarget, *, ask: bool = False) -> None:
+        """Open ``target`` on the Flipper; asks first when that acts outside the Flipper, or with ``ask``."""
+        if self.busy or not self._connected():
+            return
+        reason = files_launch.blocked(self.ctx, self._status, target)
+        if reason or not files_launch.confirm_launch(self, target, always=ask):
+            if reason:
+                self._clear_result()
+                self.status.show_info(reason)
+            return
+        reason = files_launch.blocked(self.ctx, self._status, target)
+        if reason:  # a sync began, or the Flipper went away, while the question was open
+            self.status.show_info(reason)
+            return
+
+        def opened(started: LaunchTarget) -> None:
+            self.ctx.notify(files_launch.started_text(started), "Remote control", self.ctx.show_remote)
+
+        def failed(exc: BaseException) -> None:
+            text = files_launch.failure_text(exc)
+            self.status.show_error(text)
+            self.remote_button.setVisible(files_launch.needs_remote(exc))
+            self._announce(text, error=True)
+
+        launch = files_launch.Launch(target.path)
+        self._run(
+            f"Opening {target.name} on the Flipper",
+            launch,
+            opened,
+            cancellable=True,
+            progress=True,
+            on_error=failed,
+        )
+        self._launch_job = (launch, self._job) if self._job is not None else None
+
+    def _offer_launch(self, paths: list[str]) -> None:
+        """After an upload of one file that opens on the Flipper: offer that beside the result."""
+        target = launch_target(paths[0]) if len(paths) == 1 else None
+        if target is None or files_launch.blocked(self.ctx, self._status, target) == BLUETOOTH_ONLY_TEXT:
+            return
+        self._launch_offer = target
+        self.launch_button.setToolTip(f"Open {target.name} on the Flipper")
+        self.launch_button.setVisible(True)
+        self._update_actions()
+
+    def _launch_offered(self) -> None:
+        if self._launch_offer is not None:
+            self._launch(self._launch_offer)
+
+    def _launch_from_notice(self, target: LaunchTarget) -> None:
+        self.ctx.navigate(self.section)
+        self._launch(target)
 
     def open_selected(self) -> None:
         """Open the selected entry."""
@@ -536,10 +901,18 @@ class FilesPage(Page):
 
     def _sort_changed(self) -> None:
         self.ctx.settings.set(NS, "sort", self.sort_box.currentData())
-        self._relist()
+        self.list.set_sort(self._sort)
+        if self._entries:
+            self._show_entries(keep=True)
+            current = self.list.currentItem()
+            if current is not None:
+                self.list.scrollToItem(current)
+
+    def _sort_requested(self, sort: Sort) -> None:
+        self.sort_box.setCurrentIndex(self.sort_box.findData(sort.value))
 
     def _relist(self) -> None:
-        """List again with the new "Show hidden" or sort order; after the running job if there is one."""
+        """List again with the new "Show hidden"; after the running job if there is one."""
         if self.busy:
             self._refresh_pending = True
         elif self._connected():
@@ -550,17 +923,27 @@ class FilesPage(Page):
     def search(self) -> None:
         """Find entries below the current folder whose name contains the search text."""
         query = self.search_edit.text().strip()
-        if not query:
-            self.refresh()
-            return
+        if query:
+            self._search(query)
+        else:
+            self.open_folder(self.path)
+
+    def _search(self, query: str, *, select: str | None = None, quiet: bool = False) -> None:
+        """Show what matches ``query``; ``quiet`` leaves the status line to the change that came before."""
         root = self.path
         show_hidden = self.hidden_box.isChecked()
 
         def found(entries: list[Entry]) -> None:
+            same = self._searching and query == self._query
             self._searching = True
-            self.list.show_entries(entries, base=root)
+            self._query = query
+            self._entries = entries
+            self._show_entries(keep=same)
+            if select:
+                self.list.select_path(select)
             count = len(entries)
-            self.status.show_info(f'{count} result{"s" if count != 1 else ""} for "{query}".')
+            if not quiet:
+                self.status.show_info(f'{count} result{"s" if count != 1 else ""} for "{query}".')
             if not entries:
                 self.list.show_empty("no_files", "No files found", f'Nothing below this folder matches "{query}".')
             self._update_actions()
@@ -574,20 +957,21 @@ class FilesPage(Page):
 
     def _search_text_changed(self, text: str) -> None:
         if not text and self._searching:
-            self.refresh()
+            self.open_folder(self.path)
 
     # ------------------------------------------------------------------ create, rename, move, delete
 
     def _ask_name(self, title: str, prompt: str, default: str = "") -> str | None:
-        name = device_common.ask_text(self, title, prompt, default)
-        if name is None:
-            return None
-        name = name.strip()
-        problem = filemanager.validate_name(name)
-        if problem is not None:
-            self.status.show_error(problem)
-            return None
-        return name
+        """Ask for the name of a new entry, or the new name of ``default``, in the current folder."""
+        taken = set() if self._searching else {entry.name.casefold() for entry in self._entries}
+        taken.discard(default.casefold())
+
+        def problem(name: str) -> str | None:
+            if name.casefold() in taken:
+                return "A file or folder with this name already exists."
+            return filemanager.validate_name(name)
+
+        return device_common.ask_name(self, self.ctx.theme, title, prompt, problem, default)
 
     def new_folder(self) -> None:
         """Create a folder in the current folder."""
@@ -597,7 +981,8 @@ class FilesPage(Page):
             self._run(
                 "Creating the folder",
                 lambda device, _ctx: filemanager.mkdir(device, parent, name),
-                lambda path: self.open_folder(parent, select=path),
+                self._reload,
+                changes=True,
             )
 
     def new_file(self) -> None:
@@ -608,7 +993,8 @@ class FilesPage(Page):
             self._run(
                 "Creating the file",
                 lambda device, _ctx: filemanager.create_file(device, parent, name),
-                lambda path: self.open_folder(parent, select=path),
+                self._reload,
+                changes=True,
             )
 
     def rename(self) -> None:
@@ -620,11 +1006,12 @@ class FilesPage(Page):
         name = self._ask_name("Rename", "New name:", entry.name)
         if name is None or name == entry.name:
             return
-        parent = filemanager.parent_of(entry.path)
         self._run(
-            "Renaming",
+            self._copy_text("Renaming", [entry]),
             lambda device, _ctx: filemanager.rename(device, entry.path, name),
-            lambda path: self.open_folder(parent, select=path),
+            self._reload,
+            changes=True,
+            quit_text=f"Renaming {entry.name}",
         )
 
     def move_to(self) -> None:
@@ -632,28 +1019,34 @@ class FilesPage(Page):
         selected = self.list.selected_entries()
         if not selected:
             return
-        target = device_common.ask_text(self, "Move to", "Folder on the Flipper (for example /ext/subghz):", self.path)
+        paths = [e.path for e in selected]
+        start = self._move_target if self._move_target else self.path
+        target = files_folders.pick_folder(self, self.ctx, start, paths, show_hidden=self.hidden_box.isChecked())
         if target is None:
             return
-        target = "/" + target.strip().strip("/")
-        if target.split("/")[1:2] not in (["ext"], ["int"]):
-            self.status.show_error("Choose a folder on the SD card (/ext) or internal storage (/int).")
-            return
-        paths = [e.path for e in selected]
-        current = self.path
+        self._move_target = target
 
         def moved(result: MoveResult) -> None:
-            self.open_folder(current)
-            if result.failed:
-                names = ", ".join(display_name(p) for p in result.failed)
-                self.status.show_error(f"Could not move {names}: {next(iter(result.failed.values()))}")
+            self._reload()
+            self._show_failed("move", result.failed, len(paths))
 
         self._run(
-            "Moving",
+            self._copy_text("Moving", selected),
             lambda device, ctx: filemanager.move(device, ctx, paths, target),
             moved,
             cancellable=True,
+            changes=True,
+            quit_text="Moving files",
         )
+
+    def _show_failed(self, action: str, failed: dict[str, str], count: int) -> None:
+        """Say which of ``count`` items could not be moved or deleted, and why."""
+        if not failed:
+            return
+        names = ", ".join(display_name(path) for path in failed)
+        many = f"{len(failed)} of {count} items: " if count > 1 else ""
+        reasons = " ".join(dict.fromkeys(failed.values()))
+        self.status.show_error(f"Could not {action} {many}{names}. {reasons}")
 
     def delete(self) -> None:
         """Delete the selected entries after a confirmation."""
@@ -668,11 +1061,18 @@ class FilesPage(Page):
             return
         paths = [e.path for e in selected]
 
-        def deleted(_result: None) -> None:
-            self.ctx.controller.refresh_info()
-            self.refresh()
+        def deleted(failed: dict[str, str]) -> None:
+            self._reload()
+            self._show_failed("delete", failed, len(paths))
 
-        self._run("Deleting", lambda device, ctx: filemanager.delete(device, ctx, paths), deleted, cancellable=True)
+        self._run(
+            "Deleting",
+            lambda device, ctx: filemanager.delete(device, ctx, paths),
+            deleted,
+            cancellable=True,
+            changes=True,
+            quit_text="Deleting files",
+        )
 
     # ------------------------------------------------------------------ transfers
 
@@ -704,34 +1104,56 @@ class FilesPage(Page):
             return
         remote_dir = self.path
 
-        def checked(clashes: list[str]) -> None:
-            if clashes and not device_common.confirm(
-                self,
-                "Replace files?",
-                f"{', '.join(clashes)} already exist{'s' if len(clashes) == 1 else ''} in this folder. "
-                "Uploading replaces them.",
-                "Replace",
-            ):
-                return
-            self._upload(sources, remote_dir)
+        def checked(plan: UploadPlan) -> None:
+            if self._confirm_upload(plan):
+                self._upload(sources, remote_dir, plan)
 
         # The list may hide dot files or show search results: ask the Flipper what is there.
-        self._run("Checking", lambda device, _ctx: filemanager.upload_clashes(device, sources, remote_dir), checked)
+        self._run(
+            "Checking",
+            lambda device, ctx: filemanager.plan_upload(device, ctx, sources, remote_dir),
+            checked,
+            cancellable=True,
+        )
 
-    def _upload(self, sources: list[Path], remote_dir: str) -> None:
+    def _confirm_upload(self, plan: UploadPlan) -> bool:
+        """Ask about files the Flipper cannot store and about files the upload replaces."""
+        if plan.refused:
+            text, reason = filemanager.refused_text(plan.refused), next(iter(plan.refused.values()))
+            count = len(plan.files)
+            if not count:
+                self.status.show_error(f"{text} {reason}")
+                return False
+            rest = "the other file" if count == 1 else f"the other {count} files"
+            if not device_common.confirm(self, "Skip files?", f"{text} Upload {rest}?", "Skip them", details=reason):
+                return False
+        return not plan.clashes or device_common.confirm(
+            self,
+            "Replace files?",
+            f"{', '.join(plan.clashes)} already exist{'s' if len(plan.clashes) == 1 else ''} in this folder. "
+            "Uploading replaces them.",
+            "Replace",
+        )
+
+    def _upload(self, sources: list[Path], remote_dir: str, plan: UploadPlan) -> None:
         def uploaded(paths: list[str]) -> None:
             count = len(paths)
-            self.ctx.controller.refresh_info()
-            self.open_folder(remote_dir)
-            self.status.show_info(f"Uploaded {count} file{'s' if count != 1 else ''}.")
+            self._reload()
+            text = f"Uploaded {count} file{'s' if count != 1 else ''}."
+            self.status.show_info(text)
+            self._offer_launch(paths)
+            self._announce(text)
 
         on_file = self._file_reporter()
         self._run(
             "Uploading",
-            lambda device, ctx: filemanager.upload(device, ctx, sources, remote_dir, on_file),
+            lambda device, ctx: filemanager.upload(device, ctx, sources, remote_dir, on_file, plan=plan),
             uploaded,
             cancellable=True,
             progress=True,
+            changes=True,
+            action="upload",
+            quit_text="Uploading files",
         )
 
     def download(self) -> None:
@@ -755,23 +1177,33 @@ class FilesPage(Page):
             return
 
         def downloaded(local: list[Path]) -> None:
-            shown = str(local[0]) if len(local) == 1 else str(folder)
-            self.status.show_info(f"Downloaded to {shown}")
+            shown = local[0] if len(local) == 1 else folder
+            text = f"Downloaded to {shown}"
+            self.status.show_info(text)
+            self._local = shown if shown.is_dir() else folder
+            self.folder_button.setVisible(True)
+            self._announce(text)
 
         self._run(
             "Downloading",
-            functools.partial(download_all, paths=paths, folder=folder, on_file=self._file_reporter()),
+            functools.partial(filemanager.download_all, paths=paths, local_dir=folder, on_file=self._file_reporter()),
             downloaded,
             cancellable=True,
             progress=True,
+            action="download",
+            quit_text="Downloading files",
         )
 
     def _file_reporter(self) -> filemanager.FileFn:
         """``on_file`` for a transfer job: shows the file's name and number in the progress row."""
         gui = self.ctx.controller.gui
 
+        def show(index: int, count: int, name: str) -> None:
+            self._item = (index, count, name)
+            self.progress.set_item(index, count, name)
+
         def report(index: int, count: int, name: str) -> None:
-            gui.post(lambda: self.progress.set_item(index, count, name))
+            gui.post(lambda: show(index, count, name))
 
         return report
 
@@ -786,7 +1218,7 @@ class FilesPage(Page):
     def _edit_path(self, path: str) -> None:
         def loaded(data: bytes) -> None:
             dialog = EditorDialog(self.ctx, path, data, self)
-            dialog.saved.connect(lambda saved: self.open_folder(filemanager.parent_of(saved), select=saved))
+            dialog.saved.connect(self._reload)
             dialog.finished.connect(lambda _code: self._forget_editor(dialog))
             self.editors.append(dialog)
             dialog.open()
@@ -806,7 +1238,13 @@ class FilesPage(Page):
 
     def _context_menu(self, position: Any) -> None:
         menu = QMenu(self)
-        for key in ("open", "edit", "download", None, "rename", "move", "delete", None, "new_folder", "refresh"):
+        menu.setToolTipsVisible(True)
+        groups = (
+            ("open", "open_on_flipper", "edit", "download"),
+            ("rename", "move", "delete", "copy_path"),
+            ("new_folder", "refresh"),
+        )
+        for key in (*groups[0], None, *groups[1], None, *groups[2]):
             if key is None:
                 menu.addSeparator()
             else:
@@ -814,5 +1252,5 @@ class FilesPage(Page):
         menu.popup(self.list.viewport().mapToGlobal(position))
 
 
-def _list(device: FlipperDevice, _ctx: JobContext, *, path: str, show_hidden: bool, sort: Sort) -> list[Entry]:
-    return filemanager.list_dir(device, path, show_hidden=show_hidden, sort=sort)
+def _list(device: FlipperDevice, _ctx: JobContext, *, path: str, show_hidden: bool) -> list[Entry]:
+    return filemanager.list_dir(device, path, show_hidden=show_hidden)

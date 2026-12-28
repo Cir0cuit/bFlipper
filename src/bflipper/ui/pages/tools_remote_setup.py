@@ -14,6 +14,7 @@ from pathlib import PurePosixPath
 from typing import Any
 
 from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtGui import QHideEvent
 from PySide6.QtWidgets import QHBoxLayout, QProgressBar, QPushButton, QScrollArea, QVBoxLayout, QWidget
 
 from bflipper.core import remotes
@@ -26,8 +27,10 @@ from bflipper.core.remotes import FlipperBusy, IrEmitter, IrSignal
 from bflipper.core.worker import Job, JobContext
 from bflipper.flipper.device import FlipperDevice
 from bflipper.flipper.errors import FlipperCancelled
+from bflipper.ui import shortcuts
 from bflipper.ui.pages import tools_common
 from bflipper.ui.pages._base import AppContext
+from bflipper.ui.pages._idle_app import IdleAppCloser
 from bflipper.ui.pages.tools_remote_grid import (
     Part,
     RemoteGrid,
@@ -43,14 +46,17 @@ __all__ = ["IrSender", "LoadedRemote", "RemoteScreen", "WizardScreen", "load_rem
 
 logger = logging.getLogger(__name__)
 
-HOW_TO_USE = (
-    "Point the Flipper at the device. Click a button to send its signal, hold it to keep sending. "
-    "Tab to a button and press Space or Enter to use the keyboard."
-)
 NO_MATCH = "No remote matches your answers."
 WIZARD_STEPS = "1. Point your Flipper Zero at the device.\n2. Click the button below."
 #: What the screens need the Flipper for; completes the shared connection notice.
 PURPOSE = "send signals"
+
+
+def _how_to_use() -> str:
+    return (
+        "Point the Flipper at the device. Click a button to send its signal, hold it to keep sending. Tab to a "
+        f"button and press {shortcuts.key_name('Space')} or {shortcuts.key_name('Return')} to use the keyboard."
+    )
 
 
 def connect_hint(ctx: AppContext) -> str:
@@ -149,6 +155,7 @@ class IrSender(QObject):
         self.ctx = ctx
         self._owner = owner
         self._emitter = IrEmitter()
+        self._idle_app = IdleAppCloser(ctx.controller, self)
         self._job: Job[Any] | None = None
         self._holding = False
         self.sending_index: int | None = None
@@ -218,17 +225,34 @@ class IrSender(QObject):
         self._emit_busy()
 
     def stop(self) -> None:
-        """End a hold, if any (call when the screen closes)."""
+        """End a hold, if any, and close the Infrared app (call when the screen is left).
+
+        A signal that still waits behind another job is not sent any more: by then nobody points
+        the Flipper at anything.
+        """
+        if self._job is not None and self._job.withdraw():
+            self._job = None
+            self._holding = False
+            self._emit_busy()
         self.release()
+        self._idle_app.close()
 
     def _start(self, fn: DeviceJob[None], on_done: Callable[[None], None]) -> None:
         self.flipper_busy = False
-        self._job = self.ctx.controller.submit(fn, on_done, self._fail, owner=self._owner)
+        self._idle_app.used()
+        job: Job[Any]
+
+        def failed(exc: BaseException) -> None:
+            if self._job is job:  # not one that stop() took back: another signal may be on its way
+                self._fail(exc)
+
+        job = self._job = self.ctx.controller.submit(fn, on_done, failed, owner=self._owner)
         self.busy_changed.emit(True)
 
     def _emit_busy(self) -> None:
         if not self.busy:
             self.sending_index = None
+            self._idle_app.rest()
         self.busy_changed.emit(self.busy)
 
     def _tap_done(self, _result: object) -> None:
@@ -252,6 +276,7 @@ class IrSender(QObject):
         self._holding = False
         self.sending_index = None
         self.flipper_busy = isinstance(exc, FlipperBusy)
+        self._idle_app.rest()
         self.busy_changed.emit(False)
         if not isinstance(exc, FlipperCancelled):
             self.failed.emit(_send_error(self.ctx, exc))
@@ -504,6 +529,12 @@ class WizardScreen(QWidget):
         self.answered_label.setText(f"Answered: {answered}" if answered else "")
         self._hint = show_connect_hint(self.ctx, self.message, has_step and not sendable, self._hint)
 
+    def hideEvent(self, event: QHideEvent) -> None:  # noqa: N802 - Qt API
+        """The screen or the page was left (minimising the window does not count)."""
+        super().hideEvent(event)
+        if not event.spontaneous():
+            self.ir_sender.stop()
+
     def shutdown(self) -> None:
         """Stop a held signal."""
         self.ir_sender.stop()
@@ -592,7 +623,7 @@ class RemoteScreen(QWidget):
             actions.addWidget(button)
         actions.addStretch(1)
         layout.addLayout(actions)
-        layout.addWidget(label(HOW_TO_USE, "muted", wrap=True))
+        layout.addWidget(label(_how_to_use(), "muted", wrap=True))
         self.layout_note = label("This remote has no button layout, so its signals are listed by name.", "muted")
         self.layout_note.setVisible(False)
         layout.addWidget(self.layout_note)
@@ -828,6 +859,12 @@ class RemoteScreen(QWidget):
         self.ir_sender.stop()
         self._token += 1
         self.back.emit()
+
+    def hideEvent(self, event: QHideEvent) -> None:  # noqa: N802 - Qt API
+        """The screen or the page was left (minimising the window does not count)."""
+        super().hideEvent(event)
+        if not event.spontaneous():
+            self.ir_sender.stop()
 
     def shutdown(self) -> None:
         """Stop a held signal."""

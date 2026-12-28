@@ -17,7 +17,6 @@ from PySide6.QtGui import (
     QColor,
     QFont,
     QFontDatabase,
-    QKeySequence,
     QPainter,
     QPainterPath,
     QPaintEvent,
@@ -37,6 +36,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from bflipper.ui import shortcuts
 from bflipper.ui.pages import archive_common
 from bflipper.ui.pages.key_nfc_dump import BLOCK_BYTES, CellKind, NfcDump
 from bflipper.ui.theme import Colors, ThemeManager
@@ -411,14 +411,14 @@ class NfcEditor(QWidget):
         self._theme = theme
         self.dump: NfcDump | None = None
         back = QPushButton("Back")
-        back.setToolTip("Back to the key (Alt+Left)")
+        back.setToolTip(shortcuts.with_keys("Back to the key", "dump.back"))
         back.clicked.connect(self.back_requested)
         self.title = label("Edit dump", "subtitle")
         self.save_as_button = QPushButton("Save dump as…")
         self.save_as_button.clicked.connect(self.save_as_requested)
         self.save_button = QPushButton("Save")
         self.save_button.setProperty("primary", True)
-        self.save_button.setToolTip("Save (Ctrl+S)")
+        self.save_button.setToolTip(shortcuts.with_keys("Save", "dump.save"))
         self.save_button.clicked.connect(self.save_requested)
         top = QHBoxLayout()
         top.addWidget(back)
@@ -459,8 +459,8 @@ class NfcEditor(QWidget):
         layout.addLayout(upper)
         layout.addWidget(self.data_view, 1)
         for keys, slot in (
-            ([QKeySequence("Alt+Left")], self.back_requested.emit),
-            ([QKeySequence(QKeySequence.StandardKey.Save)], self.save_requested.emit),
+            (shortcuts.sequences("dump.back"), self.back_requested.emit),
+            (shortcuts.sequences("dump.save"), self.save_requested.emit),
         ):
             action = QAction(self)
             action.setShortcuts(keys)

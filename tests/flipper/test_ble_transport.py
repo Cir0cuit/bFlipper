@@ -6,6 +6,9 @@ credits, MTU, indications and RPC-status characteristic.
 
 from __future__ import annotations
 
+import asyncio
+import signal
+import sys
 import threading
 import time
 from collections.abc import Iterator
@@ -16,6 +19,8 @@ from flipper_helpers import ble_threads
 
 from bflipper.flipper.ble import (
     CHAR_RPC_STATUS_UUID,
+    PAIRING_HELP,
+    SESSION_CLOSED_TEXT,
     BleTransport,
     color_from_uuids,
     is_flipper_advertisement,
@@ -33,6 +38,7 @@ from bflipper.flipper.errors import (
 from bflipper.flipper.proto import application_pb2, flipper_pb2, storage_pb2, system_pb2
 from bflipper.flipper.testing.fake_ble import FakeBlePeripheral
 from bflipper.flipper.testing.fake_flipper import FakeFlipper, frame
+from bflipper.flipper.testing.firmware import MOMENTUM, FirmwareProfile
 from bflipper.flipper.transport import Mode
 
 
@@ -128,6 +134,47 @@ def test_reopen_after_close_gives_a_new_session(ble: BleTransport, peripheral: F
     assert len(ble_threads()) == 1
 
 
+class _WakeupLoop(asyncio.SelectorEventLoop):
+    """Does with the signal wakeup fd what the event loop of Windows does (``proactor_events.py``)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        if threading.current_thread() is threading.main_thread():
+            signal.set_wakeup_fd(self._csock.fileno())  # type: ignore[attr-defined]
+
+    def close(self) -> None:
+        if threading.current_thread() is threading.main_thread():
+            signal.set_wakeup_fd(-1)
+        super().close()
+
+
+def test_signals_do_not_go_to_the_loop_of_the_link(
+    peripheral: FakeBlePeripheral, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A loop made on the main thread takes the signals there; closed on another, it leaves a dead socket for them."""
+    if sys.platform != "win32":
+        monkeypatch.setattr(asyncio, "new_event_loop", _WakeupLoop)
+    before = signal.set_wakeup_fd(-1)
+    try:
+        with BleTransport(peripheral.address, client_factory=peripheral.client_factory) as t:
+            assert _ping(t) == b"hi"
+            assert signal.set_wakeup_fd(-1) == -1
+        assert signal.set_wakeup_fd(-1) == -1
+    finally:
+        signal.set_wakeup_fd(before)
+
+
+def test_open_without_an_event_loop(peripheral: FakeBlePeripheral, monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_loop() -> asyncio.AbstractEventLoop:
+        raise OSError(24, "Too many open files")
+
+    monkeypatch.setattr(asyncio, "new_event_loop", no_loop)
+    t = BleTransport(peripheral.address, client_factory=peripheral.client_factory)
+    with pytest.raises(OSError, match="Too many open files"):
+        t.open()
+    assert not t.is_open and ble_threads() == []
+
+
 def test_context_manager(peripheral: FakeBlePeripheral) -> None:
     with BleTransport(peripheral.address, client_factory=peripheral.client_factory) as t:
         assert _ping(t) == b"hi"
@@ -213,6 +260,64 @@ def test_rpc_session_that_never_opens_times_out(make_ble: Any) -> None:
     assert not p.connected
 
 
+# ------------------------------------------------------------------------------ PIN lock
+
+
+def test_pin_lock_fails_the_next_request_at_once(make_ble: Any, any_firmware: FirmwareProfile) -> None:
+    p, t = make_ble(firmware=any_firmware)
+    lost: list[int] = []
+    t.add_disconnect_listener(lambda: lost.append(1))
+    p.pin_lock()
+    if any_firmware.id not in ("momentum", "roguemaster"):
+        assert _ping(t) == b"hi" and t.is_open and t.lost_text == ""
+        return
+    begin = time.monotonic()
+    with pytest.raises(FlipperDisconnected, match="locked with a PIN"):
+        _ping(t)
+    assert time.monotonic() - begin < 1
+    assert t.lost_text == SESSION_CLOSED_TEXT and len(lost) == 1
+    deadline = time.monotonic() + 2
+    while p.connected and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not p.connected  # the Flipper is free for another connection
+
+
+def test_pin_lock_during_a_request_fails_it(make_ble: Any) -> None:
+    p, t = make_ble(firmware=MOMENTUM)
+    p.flipper.rpc_hung = True
+    threading.Timer(0.2, p.pin_lock).start()
+    begin = time.monotonic()
+    with pytest.raises(FlipperDisconnected, match="locked with a PIN"):
+        t.request(_main("system_ping_request", system_pb2.PingRequest(data=b"x")), timeout=10)
+    assert time.monotonic() - begin < 2
+
+
+def test_opening_a_pin_locked_flipper_names_the_lock(make_ble: Any) -> None:
+    p, t = make_ble(open_=False, firmware=MOMENTUM, transport_kw={"rpc_ready_timeout": 0.3})
+    p.pin_lock()
+    with pytest.raises(FlipperTimeout, match="locked with a PIN") as caught:
+        t.open()
+    assert PAIRING_HELP not in str(caught.value) and "pair" not in str(caught.value).lower()
+    p.pin_unlock()
+    t.open()
+    assert _ping(t) == b"hi" and t.lost_text == ""
+
+
+def test_unlocking_while_the_link_opens_is_enough(make_ble: Any) -> None:
+    p, t = make_ble(open_=False, firmware=MOMENTUM)
+    p.pin_lock()
+    threading.Timer(0.3, p.pin_unlock).start()
+    t.open()
+    assert _ping(t) == b"hi"
+
+
+def test_a_lock_that_keeps_the_session_changes_nothing(make_ble: Any) -> None:
+    p, t = make_ble(firmware=MOMENTUM)
+    p.flipper.allow_locked_rpc_ble = True
+    p.pin_lock()
+    assert _ping(t) == b"hi"
+
+
 # ------------------------------------------------------------------------------ MTU and chunking
 
 
@@ -292,6 +397,34 @@ def test_write_spans_credit_windows_exactly(ble: BleTransport, peripheral: FakeB
     ble.request(_main("app_data_exchange_request", application_pb2.DataExchangeRequest(data=payload)))
     assert peripheral.flipper.app_data[-1] == payload
     assert peripheral.overruns == []
+
+
+@pytest.mark.parametrize("peripheral_kw", [{}, {"refill_before_response": True}], ids=["plain", "refill-first"])
+def test_upload_fills_every_gatt_write(make_ble: Any, peripheral_kw: dict[str, Any]) -> None:
+    """Every write costs a round trip: a window of 1024 bytes takes three (411 + 411 + 202)."""
+    p, t = make_ble(**peripheral_kw)
+    data = bytes((i * 31 + 5) & 0xFF for i in range(100 * 1024))
+    sent: list[int] = []
+    _upload(t, "/ext/apps_data/file.bin", data, on_sent=sent.append)
+    assert p.flipper.fs["/ext/apps_data/file.bin"] == data
+    assert p.overruns == []
+    assert sent == list(range(200))
+    assert len(p.writes) <= 3 * (sum(p.writes) // 1024 + 1) + 1
+
+
+def test_upload_that_fails_ends_with_a_whole_part(make_ble: Any) -> None:
+    """The next request must not start inside a part of which only a piece was written."""
+    p, t = make_ble()
+    parts = _write_parts("/ext/fail.bin", b"f" * 5000)
+
+    def on_sent(index: int) -> None:
+        if index == 1:
+            raise RuntimeError("a listener failed")
+
+    with pytest.raises(RuntimeError):
+        t.request(parts[0], parts=parts, on_sent=on_sent)
+    assert _ping(t) == b"hi"
+    assert t.is_open and p.connects == 1
 
 
 def test_stalled_credits_time_out_and_restart_the_link(make_ble: Any) -> None:
@@ -435,6 +568,8 @@ def test_storage_requests_do_not_interleave_with_an_upload(make_ble: Any) -> Non
 
     def lister() -> None:
         nonlocal listings
+        while not any(r.HasField("storage_write_request") for r in p.flipper.rpc_requests) and not upload_done.is_set():
+            time.sleep(0.001)  # until the first part has arrived
         while not upload_done.is_set():
             try:
                 t.request(_main("storage_list_request", storage_pb2.ListRequest(path="/ext")))
@@ -454,11 +589,10 @@ def test_storage_requests_do_not_interleave_with_an_upload(make_ble: Any) -> Non
         finally:
             upload_done.set()
 
-    up = threading.Thread(target=uploader)
-    up.start()
-    time.sleep(0.01)
     for w in workers:
         w.start()
+    up = threading.Thread(target=uploader)
+    up.start()
     up.join(30)
     for w in workers:
         w.join(10)
@@ -559,6 +693,29 @@ def test_flipper_decode_error_drops_the_link(ble: BleTransport, peripheral: Fake
     assert not peripheral.connected
     ble.open()
     assert _ping(ble) == b"hi"
+
+
+def test_the_flipper_says_that_it_could_not_decode_before_it_drops_the_link(
+    ble: BleTransport, peripheral: FakeBlePeripheral, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """However late the thread of the simulated Bluetooth stack gets to run."""
+    take = peripheral.flipper.ble_take
+    asked = threading.Event()
+
+    def late(*args: Any) -> bytes | None:
+        asked.set()
+        data = take(*args)
+        if data:
+            time.sleep(0.15)
+        return data
+
+    monkeypatch.setattr(peripheral.flipper, "ble_take", late)
+    assert asked.wait(5)
+    before = len(peripheral.indications)
+    with pytest.raises(FlipperDisconnected):
+        ble.request(_main("app_button_press_request", application_pb2.AppButtonPressRequest(args="a" * 600)))
+    assert len(peripheral.indications) == before + 1
+    assert peripheral.wait_idle() and not peripheral.connected
 
 
 def test_fake_gives_a_new_sessions_output_only_to_a_reader_of_that_session() -> None:
@@ -690,11 +847,12 @@ def test_cancel_between_parts_ends_the_upload(ble: BleTransport, peripheral: Fak
             cancel.set()
 
     data = b"k" * 5000
-    with pytest.raises(FlipperCancelled, match="4 of 10 parts"):
+    # Part 5 is in the same GATT write as the end of part 4, so it is sent completely.
+    with pytest.raises(FlipperCancelled, match="5 of 10 parts"):
         _upload(ble, "/ext/cancel.bin", data, on_sent=on_sent)
     ble.cancel_event = None
     # The final (empty) part closed the file with the parts sent so far.
-    assert peripheral.flipper.fs["/ext/cancel.bin"] == data[: 4 * 512]
+    assert peripheral.flipper.fs["/ext/cancel.bin"] == data[: 5 * 512]
     assert _ping(ble) == b"hi"
 
 
@@ -1046,7 +1204,8 @@ def test_a_held_link_is_taken_only_after_it_stayed_unused(monkeypatch: pytest.Mo
     try:
         started = time.monotonic()
         t.open()
-        assert time.monotonic() - started >= 0.4
+        # The event loop may end a wait one tick of the clock early: 16 ms on Windows.
+        assert time.monotonic() - started >= 0.4 - time.get_clock_info("monotonic").resolution
     finally:
         t.close()
         p.shutdown()
@@ -1133,8 +1292,6 @@ def test_a_held_link_is_not_named_with_a_custom_client_or_off_linux(monkeypatch:
 
 @pytest.mark.parametrize("held", [True, False])
 def test_a_held_link_is_named_when_connecting_times_out(monkeypatch: pytest.MonkeyPatch, held: bool) -> None:
-    import asyncio
-
     import bleak
 
     p = FakeBlePeripheral()
@@ -1164,8 +1321,6 @@ def test_a_held_link_is_named_when_connecting_times_out(monkeypatch: pytest.Monk
 
 
 def test_bluez_held_device_without_a_usable_system_bus(monkeypatch: pytest.MonkeyPatch) -> None:
-    import asyncio
-
     from bflipper.flipper import ble, ble_pair
 
     async def refused() -> Any:

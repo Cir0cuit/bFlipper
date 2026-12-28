@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QGuiApplication, QKeyEvent, QKeySequence, QMouseEvent, QPixmap, QShortcut
+from PySide6.QtGui import QGuiApplication, QKeyEvent, QMouseEvent, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from bflipper.core.cloud.catalog import AppDetail, AppShort, BuildState, CatalogError, share_url
+from bflipper.ui import shortcuts
 from bflipper.ui.pages._base import AppContext
 from bflipper.ui.pages.apps._art import art_pixmap, tinted
 from bflipper.ui.pages.apps._dialogs import (
@@ -176,7 +177,7 @@ class DetailView(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         bar = QHBoxLayout()
         self.back_button = QPushButton("Back")
-        self.back_button.setToolTip("Back to the list (Esc)")
+        self.back_button.setToolTip(shortcuts.with_keys("Back to the list", "apps.back"))
         self.copy_link = QPushButton("Copy link")
         self.browser = QPushButton("Open in browser")
         bar.addWidget(self.back_button)
@@ -291,7 +292,7 @@ class DetailView(QWidget):
         self.scroll_area = scroll
         outer.addWidget(scroll, 1)
 
-        for keys in (QKeySequence(Qt.Key.Key_Escape), QKeySequence("Alt+Left")):
+        for keys in shortcuts.sequences("apps.back"):
             shortcut = QShortcut(keys, self)
             shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
             shortcut.activated.connect(self.back)

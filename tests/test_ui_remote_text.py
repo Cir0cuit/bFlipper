@@ -9,14 +9,19 @@ import pytest
 from PySide6.QtCore import QByteArray, QPoint, QPointF, Qt, QUrl
 from PySide6.QtGui import QColor, QDesktopServices, QImage, QTextDocument, QWheelEvent
 from PySide6.QtWidgets import QApplication, QLabel, QScrollArea, QTextBrowser, QVBoxLayout, QWidget
+from test_ui_device import ctx, page, server
 
+from bflipper.core.cloud.firmware import Channel
 from bflipper.ui.dialogs.changelog import ChangelogDialog
+from bflipper.ui.pages.device import DevicePage
 from bflipper.ui.pages.device_update_view import UpdateScreen
 from bflipper.ui.theme import ThemeManager
 from bflipper.ui.widgets import remote_text
 from bflipper.ui.widgets.layout import label
 from bflipper.ui.widgets.remote_text import RemoteTextBrowser, RemoteTextView, open_web_link, web_links_only
 from bflipper.ui.widgets.toast import Notice, ToastHost
+
+__all__ = ["ctx", "page", "server"]  # shared fixtures
 
 
 @pytest.fixture(scope="module")
@@ -153,6 +158,26 @@ def test_generated_release_notes_still_read_well(app: QApplication) -> None:
         assert "What's Changed" in text and "Fix pairing" in text and "<!--" not in text
     finally:
         dialog.deleteLater()
+
+
+def test_the_lines_above_a_changelog_are_plain(app: QApplication, picture: Path) -> None:
+    """The channel's title comes from the update server."""
+    text = f'<img src="{picture.as_posix()}">'
+    dialog = ChangelogDialog(text, "Fix typo", subtitle=text)
+    try:
+        lines = [line for line in dialog.findChildren(QLabel) if line.text() == text]
+        assert len(lines) == 2 and all(line.sizeHint().height() < 200 for line in lines)
+    finally:
+        dialog.deleteLater()
+
+
+def test_the_update_screen_shows_outside_text_as_text(page: DevicePage, picture: Path) -> None:
+    text = f'<img src="{picture.as_posix()}">'
+    screen = page.update_screen
+    screen.set_target(text, Channel.CUSTOM)
+    screen.show_failure(text)
+    for line in (screen.version, screen.failure):
+        assert line.text() == text and line.sizeHint().height() < 200
 
 
 def test_the_firmware_changelog_uses_the_same_view() -> None:

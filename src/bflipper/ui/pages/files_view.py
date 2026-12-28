@@ -12,12 +12,17 @@ from __future__ import annotations
 from collections.abc import Callable
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QSize, Qt, Signal
+from PySide6.QtCore import QByteArray, QItemSelection, QItemSelectionModel, QSize, Qt, Signal
 from PySide6.QtGui import (
+    QContextMenuEvent,
     QDragEnterEvent,
     QDragMoveEvent,
     QDropEvent,
+    QFocusEvent,
+    QFont,
+    QFontMetrics,
     QIcon,
+    QKeyEvent,
     QMouseEvent,
     QPainter,
     QPixmap,
@@ -26,13 +31,17 @@ from PySide6.QtGui import (
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
+    QMenu,
     QProgressBar,
     QPushButton,
     QSizePolicy,
+    QStackedLayout,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -40,8 +49,9 @@ from PySide6.QtWidgets import (
 )
 
 from bflipper import resources
-from bflipper.core.filemanager import Entry
+from bflipper.core.filemanager import Entry, Sort
 from bflipper.core.keys import KeyType
+from bflipper.ui import shortcuts
 from bflipper.ui.pages.device_common import format_size
 from bflipper.ui.theme import LIGHT, Colors
 from bflipper.ui.widgets.layout import label
@@ -133,10 +143,12 @@ class FileList(QTreeWidget):
     Signals:
         dropped(list[Path]): local files or folders were dropped on the list.
         opened(Entry): an entry was double-clicked or Enter was pressed on it.
+        sort_requested(Sort): a column header was clicked; again on the same column turns the order round.
     """
 
     dropped = Signal(list)
     opened = Signal(object)
+    sort_requested = Signal(object)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -155,6 +167,9 @@ class FileList(QTreeWidget):
         header.setStretchLastSection(False)
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionsClickable(True)
+        header.sectionClicked.connect(self._header_clicked)
+        self._sort = Sort.DEFAULT
         self.itemActivated.connect(lambda item, _column: self.opened.emit(item.data(0, Qt.ItemDataRole.UserRole)))
         self.drops_enabled = True
         self.empty = EmptyState(self.viewport())
@@ -167,6 +182,21 @@ class FileList(QTreeWidget):
         for item in self._items():
             item.setIcon(0, entry_icon(item.data(0, Qt.ItemDataRole.UserRole), colors))
         self.empty.set_colors(colors)
+
+    def set_sort(self, sort: Sort) -> None:
+        """Mark the column the entries are sorted by (the caller sorts them)."""
+        self._sort = sort
+        header = self.header()
+        header.setSortIndicatorShown(sort is not Sort.DEFAULT)
+        down = sort in (Sort.NAME_REVERSED, Sort.SIZE)
+        header.setSortIndicator(
+            1 if sort in (Sort.SIZE, Sort.SIZE_REVERSED) else 0,
+            Qt.SortOrder.DescendingOrder if down else Qt.SortOrder.AscendingOrder,
+        )
+
+    def _header_clicked(self, column: int) -> None:
+        first, second = (Sort.NAME, Sort.NAME_REVERSED) if column == 0 else (Sort.SIZE, Sort.SIZE_REVERSED)
+        self.sort_requested.emit(second if self._sort is first else first)
 
     def show_empty(
         self,
@@ -190,8 +220,18 @@ class FileList(QTreeWidget):
         super().resizeEvent(event)
         self.empty.setGeometry(self.viewport().rect())
 
-    def show_entries(self, entries: list[Entry], *, base: str | None = None) -> None:
-        """Show ``entries``; with ``base``, names are shown as paths below that folder."""
+    def show_entries(self, entries: list[Entry], *, base: str | None = None, keep: bool = False) -> None:
+        """Show ``entries``; with ``base``, names are shown as paths below that folder.
+
+        ``keep`` is for the same list again: the selection, the current entry and the scroll
+        position stay. When everything selected is gone, the entry that moved up into its place is
+        selected, so a folder can be cleaned up with Del and Enter alone.
+        """
+        selected = {entry.path for entry in self.selected_entries()} if keep else set()
+        row = min((self.indexOfTopLevelItem(item) for item in self.selectedItems()), default=-1)
+        current = self.currentItem()
+        current_path = current.data(0, Qt.ItemDataRole.UserRole).path if keep and current is not None else ""
+        top = self.verticalScrollBar().value()
         self.clear()
         self.hide_empty()
         for entry in entries:
@@ -206,6 +246,29 @@ class FileList(QTreeWidget):
             item.setData(0, Qt.ItemDataRole.UserRole, entry)
             item.setTextAlignment(1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             self.addTopLevelItem(item)
+        if keep:
+            self._restore(selected, current_path, row, top)
+
+    def _restore(self, selected: set[str], current_path: str, row: int, top: int) -> None:
+        items = self._items()
+        paths = [item.data(0, Qt.ItemDataRole.UserRole).path for item in items]
+        chosen = [index for index, path in enumerate(paths) if path in selected]
+        current = paths.index(current_path) if current_path in paths else -1
+        replaced = bool(selected and items and not chosen)
+        if replaced:
+            current = min(row, len(items) - 1)
+            chosen = [current]
+        selection = QItemSelection()
+        for index in chosen:
+            selection.select(self.indexFromItem(items[index], 0), self.indexFromItem(items[index], 1))
+        model = self.selectionModel()
+        if current >= 0:
+            model.setCurrentIndex(self.indexFromItem(items[current]), QItemSelectionModel.SelectionFlag.NoUpdate)
+        model.select(selection, QItemSelectionModel.SelectionFlag.Select)
+        self.doItemsLayout()  # now, or the scroll bar still has the range of the empty list
+        self.verticalScrollBar().setValue(top)
+        if replaced:
+            self.scrollToItem(items[current])
 
     def entries(self) -> list[Entry]:
         """Every entry shown."""
@@ -216,10 +279,11 @@ class FileList(QTreeWidget):
         return [item.data(0, Qt.ItemDataRole.UserRole) for item in self.selectedItems()]
 
     def select_path(self, path: str) -> None:
-        """Select the entry with ``path`` (if shown)."""
+        """Select the entry with ``path`` (if shown) and no other, also while Ctrl is held for a shortcut."""
+        only = QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Rows
         for item in self._items():
             if item.data(0, Qt.ItemDataRole.UserRole).path == path:
-                self.setCurrentItem(item)
+                self.setCurrentItem(item, 0, only)
                 return
 
     def _items(self) -> list[QTreeWidgetItem]:
@@ -256,47 +320,227 @@ class FileList(QTreeWidget):
         self.dropped.emit(paths)
 
 
+class _Crumbs(QWidget):
+    """The row of path parts; may be narrower than its content (:class:`PathBar` makes it fit)."""
+
+    resized = Signal()
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802 - Qt API
+        return QSize(120, super().minimumSizeHint().height())
+
+    def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802 - Qt API
+        super().resizeEvent(event)
+        self.resized.emit()
+
+
+class _PathEdit(QLineEdit):
+    """The field to type a path; ``left`` when the user goes away from it without Enter."""
+
+    left = Signal()
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802 - Qt API
+        if event.key() == Qt.Key.Key_Escape:
+            self.left.emit()
+            return
+        super().keyPressEvent(event)
+
+    def focusOutEvent(self, event: QFocusEvent) -> None:  # noqa: N802 - Qt API
+        super().focusOutEvent(event)
+        if event.reason() is not Qt.FocusReason.PopupFocusReason:  # its own context menu
+            self.left.emit()
+
+
 class PathBar(QWidget):
     """Clickable path parts: Flipper > SD card > folder > ...
 
+    A path that is too long for the bar keeps its first and its last two parts; the folders
+    between them are in the menu of a "..." button. When that is still too long, the folder above
+    the open one is shortened in the middle, and then goes into the menu too. The name of the open
+    folder is shortened only when it does not fit even so. :meth:`edit_path` turns the bar into a
+    field to type a path.
+
     Signals:
+        fitted(int): the parts were laid out; how many pixels the bar needs to shorten no name.
         navigate(str): a part was clicked; the path to show.
+        entered(str): a path was typed.
     """
 
+    fitted = Signal(int)
     navigate = Signal(str)
+    entered = Signal(str)
+
+    #: Pixels between the parts, and what a part needs besides its text.
+    _GAP = 2
+    _PADDING = 14
+    #: The folder above is shortened to no less than this: less than that names no folder.
+    _LEAST = "abc\u2026"
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self._layout = QHBoxLayout(self)
-        self._layout.setContentsMargins(0, 0, 0, 0)
-        self._layout.setSpacing(2)
+        self.path = "/"
         self.buttons: list[QPushButton] = []
+        self.hidden_targets: list[str] = []
+        self._targets: list[str] = []
+        self._separators: list[QLabel] = []
+        self._crumbs = _Crumbs()
+        self._crumbs.resized.connect(self._fit)
+        self._layout = QHBoxLayout(self._crumbs)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._layout.setSpacing(self._GAP)
+        self.more_button = self._crumb("\u2026", "Show the folders in between")
+        self.more_button.clicked.connect(self._show_hidden)
+        self.edit = _PathEdit()
+        self.edit.setPlaceholderText("/ext/...")
+        self.edit.returnPressed.connect(lambda: self.entered.emit(self.edit.text()))
+        self.edit.left.connect(self._leave_edit)
+        self._stack = QStackedLayout(self)
+        self._stack.setContentsMargins(0, 0, 0, 0)
+        self._stack.addWidget(self._crumbs)
+        self._stack.addWidget(self.edit)
         self.set_path("/")
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802 - Qt API
+        return QSize(120, max(self._crumbs.minimumSizeHint().height(), self.edit.minimumSizeHint().height()))
+
+    def _crumb(self, text: str, tip: str) -> QPushButton:
+        button = QPushButton(text, self._crumbs)
+        button.setProperty("crumb", True)
+        button.setFlat(True)
+        button.setToolTip(tip)
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        return button
 
     def set_path(self, path: str) -> None:
         """Show the parts of ``path``."""
-        self.buttons = []
+        self.path = path
+        self._leave_edit()
         while self._layout.count():
             item = self._layout.takeAt(0)
             widget = item.widget() if item is not None else None
-            if widget is not None:
+            if widget is not None and widget is not self.more_button:
+                widget.hide()
                 widget.deleteLater()
         parts = [p for p in path.split("/") if p]
-        targets = ["/"] + ["/" + "/".join(parts[: i + 1]) for i in range(len(parts))]
-        for index, target in enumerate(targets):
-            button = QPushButton("Flipper" if target == "/" else display_name(target))
-            button.setProperty("crumb", True)
-            button.setFlat(True)
-            last = index == len(targets) - 1
+        self._targets = ["/"] + ["/" + "/".join(parts[: i + 1]) for i in range(len(parts))]
+        self.buttons, self._separators = [], []
+        for index, target in enumerate(self._targets):
+            last = index == len(self._targets) - 1
+            tip = f"{target}\n{shortcuts.key_texts('files.type_path')[0]} to type a path" if last else f"Go to {target}"
+            button = self._crumb(self._name(target), tip)
             button.setEnabled(not last)
-            button.setCursor(Qt.CursorShape.ArrowCursor if last else Qt.CursorShape.PointingHandCursor)
-            button.setToolTip("" if last else f"Go to {target}")
+            if last:
+                button.setCursor(Qt.CursorShape.ArrowCursor)
             button.clicked.connect(lambda _checked=False, t=target: self.navigate.emit(t))
-            self.buttons.append(button)
             if index:
-                self._layout.addWidget(label("\u203a", "muted"))
+                separator = label("\u203a", "muted")
+                self._separators.append(separator)
+                self._layout.addWidget(separator)
+            self.buttons.append(button)
             self._layout.addWidget(button)
+            if index == 0:
+                self._more_separator = label("\u203a", "muted")
+                self._layout.addWidget(self._more_separator)
+                self._layout.addWidget(self.more_button)
         self._layout.addStretch(1)
+        self._fit()
+
+    @staticmethod
+    def _name(target: str) -> str:
+        return "Flipper" if target == "/" else display_name(target)
+
+    def _fit(self) -> None:
+        """Hide and shorten parts until the row is as wide as the bar."""
+        font = QFont(self.font())
+        font.setWeight(QFont.Weight.DemiBold)  # the current part; a little too wide for the others
+        metrics = QFontMetrics(font)
+        names = [self._name(target) for target in self._targets]
+        widths = [metrics.horizontalAdvance(name) + self._PADDING for name in names]
+        separator = self._more_separator.sizeHint().width() + 2 * self._GAP
+        room = self._crumbs.width()
+        count = len(widths)
+        hidden = 0  # parts after the first one
+
+        def total() -> int:
+            shown = [widths[0], *widths[1 + hidden :]] + ([self._more_width(metrics)] if hidden else [])
+            return sum(shown) + separator * (len(shown) - 1)
+
+        natural = list(widths)
+        least = metrics.horizontalAdvance(self._LEAST) + self._PADDING
+        needed = total()
+        while total() > room and hidden < count - 3:
+            hidden += 1
+        if count > 3:
+            needed = min(needed, widths[0] + self._more_width(metrics) + widths[-2] + widths[-1] + 3 * separator)
+        if count > 2 and total() > room:  # the folder above gives way first
+            widths[-2] -= min(total() - room, max(0, widths[-2] - least))
+            if total() > room:
+                hidden += 1
+                if total() > room:
+                    hidden -= 1  # the open folder is too long also without it
+        if total() > room:
+            widths[-1] -= min(total() - room, max(0, widths[-1] - least))
+        self.hidden_targets = self._targets[1 : 1 + hidden]
+        self._more_separator.setVisible(hidden > 0)
+        self.more_button.setVisible(hidden > 0)
+        self.more_button.setFixedWidth(self._more_width(metrics))
+        for index, button in enumerate(self.buttons):
+            shown = not 1 <= index <= hidden
+            button.setVisible(shown)
+            if index:
+                self._separators[index - 1].setVisible(shown)
+            text = names[index]
+            if widths[index] < natural[index]:
+                text = metrics.elidedText(text, Qt.TextElideMode.ElideMiddle, widths[index] - self._PADDING)
+            button.setText(text.replace("&", "&&"))
+            button.setFixedWidth(widths[index])
+        self.fitted.emit(needed)
+
+    def _more_width(self, metrics: QFontMetrics) -> int:
+        return metrics.horizontalAdvance(self.more_button.text()) + self._PADDING
+
+    def _show_hidden(self) -> None:
+        menu = self.hidden_menu()
+        menu.popup(self.more_button.mapToGlobal(self.more_button.rect().bottomLeft()))
+
+    def hidden_menu(self) -> QMenu:
+        """The menu of the "..." button: the folders that have no part of their own."""
+        menu = QMenu(self)
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        for target in self.hidden_targets:
+            action = menu.addAction(display_name(target).replace("&", "&&"))
+            action.triggered.connect(lambda _checked=False, t=target: self.navigate.emit(t))
+        return menu
+
+    # ------------------------------------------------------------------ the path as text
+
+    @property
+    def editing(self) -> bool:
+        """``True`` while a path is typed."""
+        return self._stack.currentWidget() is self.edit
+
+    def edit_path(self, text: str | None = None) -> None:
+        """Show the field to type a path, with ``text`` or the current path in it."""
+        self.edit.setText(self.path if text is None else text)
+        self._stack.setCurrentWidget(self.edit)
+        self.edit.setFocus()
+        if text is None:
+            self.edit.selectAll()
+
+    def _leave_edit(self) -> None:
+        self._stack.setCurrentWidget(self._crumbs)
+
+    def copy_path(self) -> None:
+        """Put the current path on the clipboard."""
+        QApplication.clipboard().setText(self.path)
+
+    def contextMenuEvent(self, event: QContextMenuEvent) -> None:  # noqa: N802 - Qt API
+        if self.editing or not self.isEnabled():
+            return
+        menu = QMenu(self)
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        menu.addAction("Copy path", self.copy_path)
+        menu.addAction("Type a path...", self.edit_path)
+        menu.popup(event.globalPos())
 
 
 class EmptyState(QWidget):
@@ -437,11 +681,23 @@ class StorageCard(QFrame):
         """``True`` when the Flipper reported the storage as missing (no SD card)."""
         return self._known and self._space is None
 
-    def set_space(self, space: dict[str, int] | None, *, known: bool = True) -> None:
-        """Show ``{"free", "total"}`` bytes; ``None`` with ``known`` means the storage is missing."""
+    def set_space(self, space: dict[str, int] | None, *, known: bool = True, on_card: bool = False) -> None:
+        """Show ``{"free", "total"}`` bytes; ``None`` with ``known`` means the storage is missing.
+
+        ``on_card``: this is the internal storage and a folder on the SD card
+        (:func:`~bflipper.core.flipperfs.internal_on_sd`), so it has no space of its own.
+        """
         self._space = space
         self._known = known
-        if space:
+        if space and on_card:
+            self.title.setText(display_name(self.root))
+            self.text.setText("Stored on the SD card, in the hidden folder .int.")
+            self.text.setVisible(True)
+            for widget in (self.bar, self.used, self.total):
+                widget.setVisible(False)
+            self.setToolTip("Click to open.")
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+        elif space:
             total, free = int(space["total"]), int(space["free"])
             used = max(0, total - free)
             self.title.setText(display_name(self.root))

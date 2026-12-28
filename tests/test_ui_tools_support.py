@@ -6,11 +6,11 @@ Plain ``QApplication`` + ``QTest`` (no pytest-qt). Holds no tests itself.
 from __future__ import annotations
 
 import json
-import time
 from collections.abc import Callable
 from typing import Any
 
 import httpx
+from helpers import wait_until
 from PySide6.QtWidgets import QApplication, QWidget
 
 from bflipper.core.cloud.infrared import InfraredApi
@@ -29,16 +29,6 @@ def app() -> QApplication:
     if isinstance(instance, QApplication):
         return instance
     return QApplication([])
-
-
-def wait_until(predicate: Callable[[], object], timeout: float = 10.0) -> None:
-    """Process Qt events until ``predicate()`` is true."""
-    deadline = time.monotonic() + timeout
-    while not predicate():
-        if time.monotonic() > deadline:
-            raise AssertionError("condition not met in time")
-        QApplication.processEvents()
-        time.sleep(0.005)  # QTest.qWait keeps the GIL and slows the device worker
 
 
 class Harness:
@@ -61,7 +51,7 @@ class Harness:
         if self.fake is None:
             raise ConnectionError("No Flipper found.")
         fake = self.fake
-        return FlipperDevice.open("fake", serial_factory=lambda _port: fake, stream_screen=False)
+        return FlipperDevice.open("fake", serial_factory=fake.open_port, stream_screen=False)
 
     def connect(self) -> None:
         """Connect to the fake Flipper and wait until connected."""

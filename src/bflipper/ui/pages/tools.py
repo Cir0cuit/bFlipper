@@ -1,9 +1,10 @@
-"""Tools page: MIFARE Classic (Mfkey32) and the infrared Remotes Library.
+"""Tools page: MIFARE Classic (Mfkey32), the infrared Remotes Library and the command line.
 
 Same entries as the Android Tools tab (``toolstab``, MIT): a card per tool with its file-format
 icon, a picture, the title and description, an orange dot while the Flipper holds reader data
 for Mfkey32, a "Beta" pill on the Remotes Library and a chevron; the whole row opens the tool.
-The screens themselves live in ``tools_mfkey32`` and ``tools_remotes``.
+The command line is a desktop addition. The screens themselves live in ``tools_mfkey32``,
+``tools_remotes`` and ``tools_cli``.
 """
 
 from __future__ import annotations
@@ -15,7 +16,8 @@ from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QScrollArea, QStacked
 from bflipper.core import deeplink, mfkey32
 from bflipper.core.connection import Status
 from bflipper.ui.pages import tools_common
-from bflipper.ui.pages._base import AppContext, Page, register_page
+from bflipper.ui.pages._base import AppContext, Command, Page, register_page
+from bflipper.ui.pages.tools_cli import CommandLineView
 from bflipper.ui.pages.tools_mfkey32 import Mfkey32View
 from bflipper.ui.pages.tools_remotes import RemotesLibraryView
 from bflipper.ui.theme import ACCENT, ThemeManager
@@ -122,6 +124,10 @@ class ToolsPage(Page):
         self.stack.addWidget(self.home)
         self.stack.addWidget(_scrolled(self.mfkey32))
         self.stack.addWidget(self.remotes)
+        self.command_line = CommandLineView(ctx)
+        self.stack.addWidget(self.command_line)
+        self.command_line.back.connect(self.show_home)
+        self.stack.currentChanged.connect(self._screen_changed)
         self.mfkey32.back.connect(self.show_home)
         self.mfkey32.log_changed.connect(self.check_reader_data)
         self.remotes.back.connect(self.show_home)
@@ -171,6 +177,17 @@ class ToolsPage(Page):
         self.remotes_button.clicked.connect(self.show_remotes)
         inner.addWidget(self.remotes_button)
         layout.addWidget(ir)
+
+        cli, inner = self._section("ic_command_line", "Command line")
+        self.command_line_button = ToolRow(
+            theme,
+            ("pic_command_line_light", "pic_command_line_dark"),
+            "Command line",
+            "Run the Flipper's own commands and read what they print, over USB",
+        )
+        self.command_line_button.clicked.connect(self.show_command_line)
+        inner.addWidget(self.command_line_button)
+        layout.addWidget(cli)
         layout.addStretch(1)
         return home
 
@@ -183,7 +200,6 @@ class ToolsPage(Page):
 
     def show_mfkey32(self) -> None:
         """Open Mfkey32."""
-        self.mfkey32.refresh_helper()
         self.stack.setCurrentIndex(1)
 
     def open_action(self, action: object) -> bool:
@@ -197,6 +213,11 @@ class ToolsPage(Page):
         """Open the Remotes Library."""
         self.stack.setCurrentWidget(self.remotes)
         self.remotes.open()
+
+    def show_command_line(self) -> None:
+        """Open the command line."""
+        self.stack.setCurrentWidget(self.command_line)
+        self.command_line.open()
 
     # ------------------------------------------------------------------ reader data badge
 
@@ -221,12 +242,29 @@ class ToolsPage(Page):
 
     # ------------------------------------------------------------------ page hooks
 
+    def commands(self) -> list[Command]:
+        """The tools."""
+        return [
+            Command("Mfkey32", self.show_mfkey32, keywords="mifare classic extract mf keys nonces reader nfc"),
+            Command("Remotes Library", self.show_remotes, keywords="infrared ir tv remote brands"),
+            Command("Command line", self.show_command_line, keywords="cli terminal console shell log"),
+        ]
+
     def on_show(self) -> None:
         """Refresh the badge when the page appears."""
         if self.stack.currentWidget() is self.home:
             self.check_reader_data()
 
+    def _screen_changed(self, _index: int) -> None:
+        if self.stack.currentWidget() is not self.command_line:
+            self.command_line.stop_all()
+
+    def on_hide(self) -> None:
+        """Another page is shown: a command on the command line gives the Flipper back."""
+        self.command_line.stop_all()
+
     def shutdown(self) -> None:
-        """Stop calculations, downloads and held IR buttons; close the library client."""
+        """Stop calculations, held IR buttons and the running command; close the library client."""
+        self.command_line.shutdown()
         self.mfkey32.shutdown()
         self.remotes.shutdown()

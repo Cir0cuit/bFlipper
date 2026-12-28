@@ -14,7 +14,7 @@ import json
 import time
 
 from PySide6.QtCore import QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QKeySequence, QShowEvent
+from PySide6.QtGui import QAction, QShowEvent
 from PySide6.QtWidgets import (
     QFormLayout,
     QFrame,
@@ -28,11 +28,12 @@ from PySide6.QtWidgets import (
 )
 
 from bflipper.core.archive import ArchiveError, ArchiveKey, ArchiveStore
-from bflipper.core.cloud.sharing import content_for_share
 from bflipper.core.emulate import EmulateConfig
+from bflipper.core.keyfiles import shared_content
 from bflipper.core.keys import FileType, KeyType, ParsedKey
 from bflipper.core.qt_bridge import error_text
 from bflipper.core.remotes import parse_ir, parse_layout
+from bflipper.ui import shortcuts
 from bflipper.ui.pages import archive_common
 from bflipper.ui.pages._base import AppContext
 from bflipper.ui.pages.archive_list import SYNCED_COLOR
@@ -57,11 +58,13 @@ class KeyScreen(QWidget):
         back_requested(): go back to the key lists.
         edit_dump_requested(object): open the NFC editor for this :class:`ArchiveKey`.
         changed(): the archive changed (lists must be refreshed).
+        deleted(object): the key with this path was moved to Deleted.
     """
 
     back_requested = Signal()
     edit_dump_requested = Signal(object)
     changed = Signal()
+    deleted = Signal(object)
 
     def __init__(
         self,
@@ -84,7 +87,7 @@ class KeyScreen(QWidget):
         self._sync_state = ""
 
         back = QPushButton("Back")
-        back.setToolTip("Back to the key list (Esc)")
+        back.setToolTip(shortcuts.with_keys("Back to the key list", "key.back"))
         back.clicked.connect(self.back_requested)
         top = QHBoxLayout()
         top.addWidget(back)
@@ -112,7 +115,7 @@ class KeyScreen(QWidget):
         self.rename_button = QToolButton()
         self.rename_button.setAutoRaise(True)
         self.rename_button.setIconSize(QSize(18, 18))
-        self.rename_button.setToolTip("Rename and edit the note (F2)")
+        self.rename_button.setToolTip(shortcuts.with_keys("Rename and edit the note", "key.rename"))
         self.rename_button.clicked.connect(self._edit)
         name_row = QHBoxLayout()
         name_row.setSpacing(4)
@@ -183,13 +186,13 @@ class KeyScreen(QWidget):
         layout.addLayout(top)
         layout.addWidget(scroll, 1)
 
-        for keys, slot in (
-            ((QKeySequence(Qt.Key.Key_Escape), QKeySequence("Alt+Left")), self.back_requested.emit),
-            ((QKeySequence(Qt.Key.Key_F2),), lambda: self.run_action("rename")),
-            ((QKeySequence(QKeySequence.StandardKey.Delete),), self._delete_key_pressed),
+        for name, slot in (
+            ("key.back", self.back_requested.emit),
+            ("key.rename", lambda: self.run_action("rename")),
+            ("key.delete", self._delete_key_pressed),
         ):
             action = QAction(self)
-            action.setShortcuts(list(keys))
+            action.setShortcuts(shortcuts.sequences(name))
             action.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
             action.triggered.connect(slot)
             self.addAction(action)
@@ -319,7 +322,11 @@ class KeyScreen(QWidget):
         if is_ir:
             self._fill_remote()
         else:
-            self.emulate.set_key(key, parsed.total_time_ms if parsed is not None else None)
+            self.emulate.set_key(
+                key,
+                parsed.total_time_ms if parsed is not None else None,
+                parsed.protocol if parsed is not None and key.key_type is KeyType.SUB_GHZ else None,
+            )
         for button in (self.edit_button, self.share_button, self.delete_button, self.favorite, self.rename_button):
             button.setVisible(not key.deleted)
         self.dump_button.setVisible(not key.deleted and parsed is not None and parsed.nfc_editable)
@@ -390,7 +397,7 @@ class KeyScreen(QWidget):
             changer.setEnabled(not syncing and not emulating)
             changer.setToolTip(wait_sync if syncing else _STOP_EMULATING if emulating else "")
         if not syncing and not emulating:
-            self.rename_button.setToolTip("Rename and edit the note (F2)")
+            self.rename_button.setToolTip(shortcuts.with_keys("Rename and edit the note", "key.rename"))
             self.favorite.setToolTip("Favorites also show in the Flipper's Favorites menu after the sync")
         if key.key_type is KeyType.INFRARED:
             reason = self.session.block(key, syncing=syncing)
@@ -482,7 +489,7 @@ class KeyScreen(QWidget):
             archive_common.show_message(
                 self,
                 "Transmission is blocked",
-                "Transmission on this frequency is restricted in your region.",
+                text,
                 picture="pic_flipper_alert",
             )
         else:
@@ -525,13 +532,10 @@ class KeyScreen(QWidget):
         key = self.key
         assert key is not None
         try:
-            main = self.store.read(key.path)
-            shadow_path = next((p for p in key.extra_files if p.file_type is FileType.SHADOW_NFC), None)
-            shadow = self.store.read(shadow_path) if shadow_path is not None else None
+            content = shared_content(self.store, key)
         except ArchiveError as exc:
             self.message.show_error(error_text(exc))
             return
-        content = content_for_share(key.key_type, main, shadow)
         self._open(ShareDialog(self.ctx.net, self.ctx.theme, key.path, content, parent=self))
 
     def _open(self, dialog: KeyEditDialog | ShareDialog) -> None:
@@ -552,6 +556,7 @@ class KeyScreen(QWidget):
             self.message.show_error(error_text(exc))
             return
         self._after_change(None)
+        self.deleted.emit(key.path)
 
     def _restore(self) -> None:
         key = self.key

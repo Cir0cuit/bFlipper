@@ -10,6 +10,7 @@ from PySide6.QtWidgets import QHBoxLayout, QPushButton, QWidget
 
 from bflipper.core import paths
 from bflipper.core.qt_bridge import error_text
+from bflipper.flipper.forks import fork_name
 from bflipper.ui.pages._base import AppContext
 from bflipper.ui.pages.settings import _backup, _dialogs, _logs
 from bflipper.ui.pages.settings._widgets import Row, Section, StatusLine
@@ -110,7 +111,7 @@ class DataSection(Section):
         return {
             "Flipper": info.name,
             "Connection": "Bluetooth" if info.transport == "ble" else "USB",
-            "Firmware": f"{info.fork} {firmware}".strip(),
+            "Firmware": f"{fork_name(info.fork)} {firmware}".strip(),
             "Protocol": f"{info.api[0]}.{info.api[1]}",
         }
 

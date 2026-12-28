@@ -4,7 +4,8 @@ Port of the Android ``components/keyemulate`` buttons (MIT):
 
 * NFC, RFID, iButton: **Emulate** starts on click and runs until clicked again;
 * Sub-GHz: **Send** sends once on click (at least the file's length); holding the button sends
-  until it is let go; clicking while sending stops at once;
+  until it is let go; clicking while sending stops at once. Where the key goes out through the
+  command line (Momentum and RogueMaster over USB) holding sends once, too;
 * Infrared buttons work the same way through :class:`~bflipper.ui.pages.tools_remote_grid.RemoteGrid`.
 
 Every start is a user action and is confirmed once per key screen (or never again, if the user
@@ -37,8 +38,9 @@ from bflipper.core.qt_bridge import DeviceController, error_text
 from bflipper.core.worker import Job, JobContext
 from bflipper.flipper.device import FlipperDevice
 from bflipper.flipper.errors import FlipperCancelled
-from bflipper.flipper.keyboard import MOMENTUM, layout_for_fork
+from bflipper.flipper.forks import cannot_send_subghz, subghz_rpc_tx_crashes
 from bflipper.ui.pages import archive_common
+from bflipper.ui.pages._idle_app import IdleAppCloser
 from bflipper.ui.widgets.layout import label
 
 __all__ = ["HOLD_MS", "EmulateButton", "EmulateSession", "FlipperActionButton"]
@@ -66,6 +68,7 @@ class EmulateSession(QObject):
         self._starting = False
         self._start_job: Job[object] | None = None
         self._pending = 0
+        self._idle_app = IdleAppCloser(controller, self)
 
     @property
     def active(self) -> EmulateConfig | None:
@@ -83,7 +86,8 @@ class EmulateSession(QObject):
     def wait_text(self) -> str:
         """What a start that still waits is waiting for (the same words as on the other pages)."""
         text = "Waiting for the Flipper to finish its current task."
-        return waiting_text(self._controller.status, text, self._controller.exclusive)
+        controller = self._controller
+        return waiting_text(controller.status, text, controller.exclusive, controller.occupied)
 
     def block_text(self, reason: EmulateBlock, purpose: str, sync_text: str = "") -> str:
         """Text for ``reason``; "not connected" gets the wording of the connection state shown everywhere.
@@ -103,8 +107,14 @@ class EmulateSession(QObject):
         """A start or stop is queued or running on the device worker."""
         return self._pending > 0
 
-    def block(self, key: ArchiveKey, *, syncing: bool) -> EmulateBlock | None:
-        """Why ``key`` cannot be emulated now, or ``None``."""
+    @property
+    def sends_once(self) -> bool:
+        """Sub-GHz keys go out through the command line: once per job, and cancelling the job stops it."""
+        info = self._controller.device_info
+        return info is not None and info.transport != "ble" and subghz_rpc_tx_crashes(info.fork)
+
+    def block(self, key: ArchiveKey, *, syncing: bool, protocol: str | None = None) -> EmulateBlock | None:
+        """Why ``key`` cannot be emulated now, or ``None``; ``protocol`` is that of a Sub-GHz key."""
         status = self._controller.status
         info = self._controller.device_info
         return block_reason(
@@ -115,14 +125,18 @@ class EmulateSession(QObject):
             synchronized=key.synchronized,
             deleted=key.deleted,
             bluetooth=info is not None and info.transport == "ble",
-            subghz_rpc_crashes=info is not None and layout_for_fork(info.fork) is MOMENTUM,
+            subghz_rpc_crashes=info is not None and subghz_rpc_tx_crashes(info.fork),
+            receive_only=info is not None and cannot_send_subghz(info.fork, protocol),
         )
 
     def start(self, config: EmulateConfig, *, once: bool = False) -> None:
         """Start emulating (the user confirmed it); with ``once`` stop again after the minimum time."""
         self._active = config
         self._starting = True
-        self._start_job = self._submit(lambda device: self._start(device, config), urgent=False)
+        if config.key_type is KeyType.INFRARED:
+            self._idle_app.used()
+        # Not on a link made again after a cancelled read: detach() may come too late to withdraw it.
+        self._start_job = self._submit(lambda device: self._start(device, config), urgent=False, same_link=True)
         if once:
             self.stop()
         self.changed.emit()
@@ -148,18 +162,31 @@ class EmulateSession(QObject):
         """Stop the emulation; without ``force`` a send runs at least its minimum time.
 
         A forced stop jumps the device queue unless a start is still waiting (it must not
-        overtake that start).
+        overtake that start). A send through the command line holds the device worker until it is
+        over, so its job is cancelled: that stops the radio.
         """
+        active = self._active
+        if force and self._start_job is not None and self.sends_once and active and active.key_type is KeyType.SUB_GHZ:
+            self._start_job.cancel()
+            return
         self._submit(lambda device: self._emulator.stop(device, force=force), urgent=force and not self._pending)
 
     def stop_if_active(self) -> None:
-        """Force-stop when something is emulating (leaving the key screen)."""
+        """Force-stop when something is emulating and close the Infrared app (leaving the key screen)."""
         if self._active is not None or self._emulator.current is not None:
             self.stop(force=True)
+        self._idle_app.close()
 
     def detach(self) -> None:
-        """The Flipper disconnected: forget the emulation."""
+        """The Flipper disconnected: forget the emulation, and withdraw a start that still waits.
+
+        A link that a cancelled read closed is made again before the waiting jobs run. The start
+        would go out then, with no button left that shows or stops it.
+        """
+        if self._start_job is not None:
+            self._start_job.cancel()
         self._emulator.detach()
+        self._idle_app.reset()
         self._active = None
         self._starting = False
         self._start_job = None
@@ -174,12 +201,12 @@ class EmulateSession(QObject):
             self._starting = False
             self.changed.emit()
 
-    def _submit(self, fn: Callable[[FlipperDevice], object], *, urgent: bool) -> Job[object]:
+    def _submit(self, fn: Callable[[FlipperDevice], object], *, urgent: bool, same_link: bool = False) -> Job[object]:
         def job(device: FlipperDevice, _ctx: JobContext) -> object:
             return fn(device)
 
         self._pending += 1
-        return self._controller.submit(job, self._done, self._error, urgent=urgent, owner=self)
+        return self._controller.submit(job, self._done, self._error, urgent=urgent, same_link=same_link, owner=self)
 
     def _done(self, result: object) -> None:
         self._pending -= 1
@@ -200,6 +227,8 @@ class EmulateSession(QObject):
     def _sync_active(self) -> None:
         if self._pending == 0:
             self._active = self._emulator.current
+            if self._active is None:
+                self._idle_app.rest()
             self._starting = False
             self._start_job = None
         self.changed.emit()
@@ -347,6 +376,7 @@ class EmulateButton(QWidget):
         self._sync_text = sync_text
         self._key: ArchiveKey | None = None
         self._config: EmulateConfig | None = None
+        self._protocol: str | None = None
         self._confirmed = False
         self._holding = False
         self._swallow_click = False
@@ -370,11 +400,12 @@ class EmulateButton(QWidget):
         """``True`` for Sub-GHz keys (Send with tap and hold)."""
         return self._key is not None and self._key.key_type is KeyType.SUB_GHZ
 
-    def set_key(self, key: ArchiveKey, min_emulate_ms: int | None) -> None:
-        """Show the button for ``key``."""
+    def set_key(self, key: ArchiveKey, min_emulate_ms: int | None, protocol: str | None = None) -> None:
+        """Show the button for ``key``; ``protocol`` tells whether the firmware can send a Sub-GHz key."""
         if self._key is None or self._key.path != key.path:
             self._confirmed = False
         self._key = key
+        self._protocol = protocol
         self._config = EmulateConfig(key.key_type, key.path, min_emulate_ms=min_emulate_ms)
         self.refresh()
 
@@ -386,7 +417,7 @@ class EmulateButton(QWidget):
         """Update text, enabled state and hint."""
         if self._key is None:
             return
-        reason = self._session.block(self._key, syncing=self._syncing())
+        reason = self._session.block(self._key, syncing=self._syncing(), protocol=self._protocol)
         mine = self._is_mine()
         waiting = mine and self._session.starting  # queued behind another device job: nothing runs yet
         minimum = self._config.min_emulate_ms if self._config is not None else None
@@ -396,7 +427,9 @@ class EmulateButton(QWidget):
             hint = self._session.wait_text()
         elif self.is_send:
             self.button.setText("Sending…" if mine else "Send")
-            hint = "Sending from Flipper. Click to stop." if mine else "Click to send once. Hold to send continuously."
+            click = "Click to send once."
+            idle = click if self._session.sends_once else f"{click} Hold to send continuously."
+            hint = "Sending from Flipper. Click to stop." if mine else idle
         else:
             self.button.setText("Emulating… Click to stop" if mine else "Emulate")
             hint = "Emulating on Flipper." if mine else "The Flipper acts as this key until you stop it."

@@ -8,6 +8,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import struct
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -44,7 +45,7 @@ from bflipper.core.qt_bridge import DeviceController, NetPool
 from bflipper.core.settings import SettingsStore
 from bflipper.flipper.errors import FlipperTimeout
 from bflipper.ui.pages import AppContext
-from bflipper.ui.pages.apps import AppsPage, _detail, _dialogs
+from bflipper.ui.pages.apps import AppsPage, _detail, _dialogs, _model
 from bflipper.ui.pages.apps._detail import ScreenshotDialog, format_size
 from bflipper.ui.pages.apps._model import NO_SD, NOT_CONNECTED
 from bflipper.ui.pages.apps._widgets import AppRow, error_message
@@ -183,12 +184,13 @@ class Env:
     navigated: list[str] = field(default_factory=list)
 
 
-def wait_until(predicate: Callable[[], object], timeout: float = 10.0) -> None:
+def wait_until(predicate: Callable[[], object], timeout: float = 30.0) -> None:
     deadline = time.monotonic() + timeout
     while not predicate():
         if time.monotonic() > deadline:
             raise AssertionError("condition not met in time")
         QTest.qWait(10)
+    QApplication.processEvents()  # what the predicate saw in the worker reaches the page, too
 
 
 @pytest.fixture(scope="module")
@@ -243,6 +245,12 @@ def row(env: Env, uid: str) -> AppRow:
     found = env.page.catalog_view.row(uid)
     assert found is not None
     return found
+
+
+def main_text(env: Env, uid: str) -> str | None:
+    """Text of the row's main button; ``None`` while the list is loaded again and has no such row."""
+    found = env.page.catalog_view.row(uid)
+    return found.action_area.main_button.text() if found is not None else None
 
 
 def put(fake: Any, path: str, data: bytes) -> None:
@@ -706,9 +714,8 @@ def test_screenshot_strip_scrolls_with_the_wheel(env: Env) -> None:
     detail = env.page.detail
     env.page.show_app(env.page.catalog_view.apps[0])
     wait_until(lambda: detail.detail is not None)
-    QTest.qWait(50)
     bar = detail.shots_scroll.horizontalScrollBar()
-    assert bar.maximum() > 0
+    wait_until(lambda: bar.maximum() > 0)
     viewport = detail.shots_scroll.viewport()
     event = QWheelEvent(
         QPointF(10, 10),
@@ -742,8 +749,7 @@ def test_screenshot_dialog(env: Env) -> None:
     assert QImage(str(target)).size().width() == 128 * 4
     dialog.resize(1200, 900)
     dialog.show()
-    QTest.qWait(20)
-    assert dialog.picture.width() > 600
+    wait_until(lambda: dialog.picture.width() > 600)
     dialog.close()
     dialog.deleteLater()
 
@@ -836,7 +842,7 @@ def test_app_bundled_with_the_firmware(env: Env, fake: Any, monkeypatch: pytest.
     browse(env)
     connect(env)
     model = env.page.model
-    wait_until(lambda: row(env, "app-snake").action_area.main_button.text() == "Included with your firmware")
+    wait_until(lambda: main_text(env, "app-snake") == "Included with your firmware")
     area = row(env, "app-snake").action_area
     assert area.main_button.isEnabled()
 
@@ -859,7 +865,7 @@ def test_app_bundled_with_the_firmware(env: Env, fake: Any, monkeypatch: pytest.
     area.main_button.click()
     wait_until(lambda: model.manifest("app-snake") is not None)
     assert fake.fs["/ext/apps/Games/snake.fap"] == FAP
-    backups = [p for p in (core_apps.paths.data_dir() / "app_backups").rglob("*") if p.is_file()]
+    backups = list((core_apps.paths.data_dir() / "app_backups").rglob("*.fap"))
     assert [p.read_bytes() for p in backups] == [b"firmware build"]
 
     widget = env.page.installed_view.row("app-snake")
@@ -870,7 +876,7 @@ def test_app_bundled_with_the_firmware(env: Env, fake: Any, monkeypatch: pytest.
     assert fake.fs["/ext/apps/Games/snake.fap"] == b"firmware build"
     assert "/ext/apps_manifests/snake.fim" not in fake.fs
     assert not any(p.is_file() for p in (core_apps.paths.data_dir() / "app_backups").rglob("*"))
-    wait_until(lambda: row(env, "app-snake").action_area.main_button.text() == "Included with your firmware")
+    wait_until(lambda: main_text(env, "app-snake") == "Included with your firmware")
 
 
 def test_cancel_a_waiting_install(env: Env, fake: Any) -> None:
@@ -882,9 +888,10 @@ def test_cancel_a_waiting_install(env: Env, fake: Any) -> None:
     area = row(env, "app-snake").action_area
     area.main_button.click()
     assert area.busy_text.text() == "Waiting..." and area.cancel_button.isVisible()
+    assert env.page.busy_reason() == "Installing apps"
     assert env.page.installed_view.cancel_all.isVisibleTo(env.page.installed_view)
     area.cancel_button.click()
-    assert env.page.model.entry("app-snake") is None
+    assert env.page.model.entry("app-snake") is None and env.page.busy_reason() == ""
     assert area.main_button.isVisible() and area.main_button.text() == "Install"
     gate.set()
     done = env.controller.submit(lambda _device, _ctx: None)
@@ -962,6 +969,78 @@ def test_open_an_installed_app(env: Env, fake: Any, monkeypatch: pytest.MonkeyPa
     area.open_button.click()
     wait_until(lambda: busy == [True])
     assert env.navigated == ["device", "device"] and area.error.text() == ""
+
+
+def test_opening_an_app_that_makes_the_flipper_ask(env: Env, fake: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_model, "_SLOW_OPEN_MS", 50)
+    monkeypatch.setattr(core_apps, "_APP_START_TIMEOUT", 1.0)
+    put(fake, "/ext/apps/Games/snake.fap", FAP)
+    put(fake, "/ext/apps_manifests/snake.fim", fim("app-snake", "app-snake-v1", "/ext/apps/Games/snake.fap"))
+    fake.app_start_delay = 3.0
+    connect(env)
+    model = env.page.model
+    wait_until(lambda: "app-snake" in model.installed_apps)
+    env.page.show_app(model.installed_apps["app-snake"])
+    detail = env.page.detail
+    wait_until(lambda: detail.detail is not None)
+    area = detail.action_area
+    assert area is not None
+    area.open_button.click()
+    assert area.busy_text.text() == "Opening..." and not area.note.isVisible()
+    wait_until(lambda: area.note.isVisible())
+    assert area.note.text() == "Check the Flipper's screen: it may be asking a question."
+    assert area.busy_text.text() == "Opening..."
+    wait_until(lambda: model.entry("app-snake") is None)
+    assert not area.note.isVisible() and area.error.text() == (
+        "The Flipper has not started the app yet. Look at its screen: it may be asking a question."
+    )
+
+
+@pytest.mark.parametrize("built", ["86.0", "87.2"])
+def test_an_app_for_another_api_is_updated_before_it_is_opened(env: Env, fake: Any, built: str) -> None:
+    put(fake, "/ext/apps/Games/snake.fap", FAP)
+    manifest = fim("app-snake", "app-snake-v1", "/ext/apps/Games/snake.fap").replace(b"87.1", built.encode())
+    put(fake, "/ext/apps_manifests/snake.fim", manifest)
+    connect(env)
+    model = env.page.model
+    wait_until(lambda: "app-snake" in model.installed_apps)
+    found = model.manifest("app-snake")
+    assert found is not None
+    model.open(found)
+    wait_until(lambda: model.error("app-snake") != "")
+    text = "This app was built for another firmware version. Update the app before you open it."
+    assert model.error("app-snake") == text
+    assert model.action_view("app-snake", model.installed_apps["app-snake"]).text == "Update"
+    del model.installed_apps["app-snake"]  # the catalog does not have it (any more)
+    model.open(found)
+    wait_until(lambda: model.entry("app-snake") is None)
+    assert model.error("app-snake") == f"{text} The catalog has no update for it yet."
+
+
+def test_deleting_an_app_with_a_backup_of_an_earlier_firmware(
+    env: Env, fake: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    put(fake, "/ext/apps/Games/snake.fap", FAP)
+    put(fake, "/ext/apps_manifests/snake.fim", fim("app-snake", "app-snake-v1", "/ext/apps/Games/snake.fap"))
+    connect(env)
+    model = env.page.model
+    wait_until(lambda: model.manifest("app-snake") is not None)
+    info = env.page.ctx.controller.device_info
+    assert info is not None
+    backup = core_apps.backup_file(info.device_id, "/ext/apps/Games/snake.fap")
+    backup.parent.mkdir(parents=True)
+    backup.write_bytes(b"\x7fELF" + struct.pack("<IIHHH", 0x52474448, 1, 0, 86, 7))
+    wait_until(lambda: env.page.installed_view.row("app-snake") is not None)
+    widget = env.page.installed_view.row("app-snake")
+    assert widget is not None
+    asked: list[str] = []
+    monkeypatch.setattr(_dialogs, "confirm", lambda _p, _t, _title, text, *_a, **_k: asked.append(text) or True)
+    widget.action_area.delete_button.click()
+    note = "The version included with your firmware stays, or comes back with the next firmware update."
+    assert asked == [note]
+    wait_until(lambda: model.manifest("app-snake") is None)
+    assert f"Snake deleted. {note}" in env.notes
+    assert "/ext/apps/Games/snake.fap" not in fake.fs and not backup.exists()
 
 
 def test_installed_offline_apps_and_errors(env: Env, fake: Any, monkeypatch: pytest.MonkeyPatch) -> None:

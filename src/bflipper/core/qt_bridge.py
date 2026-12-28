@@ -4,6 +4,7 @@
   connect to its signals and call :meth:`DeviceController.submit` for device work.
 * :class:`NetPool` runs blocking non-device work (HTTP, BLE scans, pairing) on a thread pool.
 * :class:`GuiCaller` runs a function on the GUI thread, optionally waiting for its result.
+* :class:`GuiCollector` runs Python's cycle collector on the GUI thread only.
 
 Every callback passed to ``submit`` runs on the GUI thread. Pass ``owner=<widget>`` to drop
 callbacks that arrive after that widget was deleted. This is the only core module that imports Qt.
@@ -12,6 +13,8 @@ callbacks that arrive after that widget was deleted. This is the only core modul
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
+import gc
 import logging
 import queue
 import threading
@@ -20,7 +23,7 @@ from collections.abc import Callable
 from typing import Any, TypeVar
 
 import shiboken6
-from PySide6.QtCore import QObject, Qt, QThread, Signal, Slot
+from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
 
 from bflipper.core.connection import Status
 from bflipper.core.device_service import (
@@ -37,7 +40,15 @@ from bflipper.core.settings import SavedDevice, SettingsStore
 from bflipper.core.worker import Job, ProgressFn
 from bflipper.flipper.errors import FlipperCancelled
 
-__all__ = ["DeviceController", "GuiCaller", "GuiClosed", "NetPool", "error_sentence", "error_text"]
+__all__ = [
+    "DeviceController",
+    "GuiCaller",
+    "GuiClosed",
+    "GuiCollector",
+    "NetPool",
+    "error_sentence",
+    "error_text",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -166,8 +177,86 @@ class GuiCaller(QObject):
             logger.exception("GUI callback failed")
 
 
+class GuiCollector(QObject):
+    """Runs Python's cycle collector on the GUI thread, from a timer, and nowhere else.
+
+    By itself Python collects in whichever thread happens to create an object. When that is a
+    worker, the pictures, timers and dialogs that are garbage by then are destroyed there, while
+    the GUI thread may be painting. Qt does not allow that, and the process can end with it.
+
+    Create it on the GUI thread before the first worker starts. The thresholds of ``gc`` stay in
+    force: young objects are looked at when enough new ones came up, all objects only when those
+    that survived came to a quarter of them.
+    """
+
+    #: Time between two looks at the counters, in ms. A look costs about a microsecond.
+    INTERVAL = 200
+    #: The same while a worker makes objects quickly: short rounds, so the window stays smooth.
+    BUSY_INTERVAL = 20
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._automatic = gc.isenabled()
+        gc.disable()
+        self._since_middle = 0  # new objects since the last round over the two young generations
+        self._since_full = 0
+        self._survived = 0  # objects that outlived a round since the last full one
+        self._living = 0  # objects after the last full round
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self.check)
+        self._timer.start(self.INTERVAL)
+
+    def check(self) -> None:
+        """Collect what is due by now. For code that makes much garbage without an event loop."""
+        young, middle, old = gc.get_threshold()
+        new = gc.get_count()[0]  # counts on while the automatic collection is off
+        if not young or new <= young:
+            if self._timer.interval() != self.INTERVAL:
+                self._timer.setInterval(self.INTERVAL)
+            return
+        if new > 10 * young and self._timer.interval() != self.BUSY_INTERVAL:
+            self._timer.setInterval(self.BUSY_INTERVAL)  # until a look finds nothing to do
+        self._since_middle += new
+        self._since_full += new
+        if self._since_full > young * middle * old and self._survived * 4 > self._living:
+            gc.collect(2)
+            self._living = len(gc.get_objects())
+            self._since_middle = self._since_full = self._survived = 0
+        elif self._since_middle > young * middle:
+            self._survived += new - gc.collect(1)
+            self._since_middle = 0
+        else:
+            self._survived += new - gc.collect(0)
+
+    def stop(self) -> None:
+        """Hand the work back to Python's automatic collection, if it was on before."""
+        self._timer.stop()
+        if self._automatic:
+            gc.enable()
+
+
+class _Held:
+    """Holds what a background task got from the GUI thread until its worker is through with it.
+
+    A worker often uses these objects last. If it dropped the last reference as well, a dialog
+    closed meanwhile would be taken apart on its thread, with the pictures and timers in it.
+    """
+
+    def __init__(self, caller: GuiCaller, *objects: object) -> None:
+        self._caller = caller
+        self._objects = list(objects)
+
+    def add(self, value: object) -> None:
+        self._objects.append(value)
+
+    def let_go(self) -> None:
+        """Let go of the objects, on the GUI thread. The worker calls this when it dropped its own references."""
+        with contextlib.suppress(RuntimeError):  # the caller was deleted: the program is quitting
+            self._caller.post(self._objects.clear)
+
+
 def _guarded(
-    caller: GuiCaller, callback: Callable[[Any], None] | None, owner: QObject | None
+    caller: GuiCaller, callback: Callable[[Any], None] | None, owner: QObject | None, held: _Held
 ) -> Callable[[Any], None] | None:
     """Wrap ``callback`` so it runs on the GUI thread, and only while ``owner`` is alive."""
     if callback is None:
@@ -179,6 +268,7 @@ def _guarded(
             if owner is None or shiboken6.isValid(owner):
                 cb(value)
 
+        held.add(run)
         caller.post(run)
 
     return deliver
@@ -193,7 +283,7 @@ class DeviceController(QObject):
         battery(Battery): battery level changed.
         frame(ScreenFrame): a screen frame while the screen stream runs.
         device_changed(SavedDevice | None): the saved device changed (already persisted).
-        exclusive_changed(str): :attr:`exclusive` changed.
+        exclusive_changed(str): :attr:`exclusive` or :attr:`occupied` changed; carries :attr:`exclusive`.
         error(str): a job without ``on_error`` failed; text for the user.
 
     Args:
@@ -224,6 +314,7 @@ class DeviceController(QObject):
         self.settings = settings
         self.gui = GuiCaller(self)
         self._exclusive = ""
+        self._occupied: list[str] = []
         events = ServiceEvents(
             state=self._emit(self.state_changed),
             info=self._emit(self.info),
@@ -282,6 +373,29 @@ class DeviceController(QObject):
             self._exclusive = reason
             self.exclusive_changed.emit(reason)
 
+    @property
+    def occupied(self) -> str:
+        """What holds the Flipper for as long as the user likes, e.g. ``"the command line"``; else ``""``.
+
+        Jobs wait until it is done, and ``waiting_text()`` says so. Unlike :attr:`exclusive` the
+        user may cut it off. The one that came first is named: the others wait for it.
+        """
+        return self._occupied[0] if self._occupied else ""
+
+    def set_occupied(self, by: str, on: bool = True) -> None:
+        """``by`` holds the Flipper now or waits for it (``on``), or has given it back.
+
+        Emits :attr:`exclusive_changed` when :attr:`occupied` changes: everybody who shows what a
+        job waits for draws it again on that signal.
+        """
+        before = self.occupied
+        if on and by not in self._occupied:
+            self._occupied.append(by)
+        elif not on and by in self._occupied:
+            self._occupied.remove(by)
+        if self.occupied != before:
+            self.exclusive_changed.emit(self._exclusive)
+
     # ------------------------------------------------------------------ connection
 
     def start(self) -> None:
@@ -336,29 +450,32 @@ class DeviceController(QObject):
         on_progress: ProgressFn | None = None,
         *,
         urgent: bool = False,
+        same_link: bool = False,
         owner: QObject | None = None,
     ) -> Job[T]:
         """Run ``fn(device, context)`` on the device worker; callbacks run on the GUI thread.
 
         Without ``on_error`` a failure is shown through the :attr:`error` signal (a cancel is
-        silent). ``on_progress(done, total)`` is delivered on the GUI thread as well.
+        silent). ``on_progress(done, total)`` is delivered on the GUI thread as well. For
+        ``same_link`` see ``DeviceService.submit``.
         """
+        held = _Held(self.gui, fn, on_done, on_error, on_progress, owner)
         progress_cb: ProgressFn | None = None
         if on_progress is not None:
             report = on_progress
-            deliver = _guarded(self.gui, lambda pair: report(*pair), owner)
-            assert deliver is not None
 
             def progress(done: int, total: int) -> None:
-                deliver((done, total))
+                self.gui.post(lambda: report(done, total) if owner is None or shiboken6.isValid(owner) else None)
 
             progress_cb = progress
         return self.service.submit(
             fn,
-            on_done=_guarded(self.gui, on_done, owner),
-            on_error=_guarded(self.gui, on_error or self._report_error, owner),
+            on_done=_guarded(self.gui, on_done, owner, held),
+            on_error=_guarded(self.gui, on_error or self._report_error, owner, held),
             on_progress=progress_cb,
+            on_left=held.let_go,
             urgent=urgent,
+            same_link=same_link,
         )
 
     def _report_error(self, exc: BaseException) -> None:
@@ -397,21 +514,23 @@ class _DaemonPool:
     def __init__(self, max_workers: int, name: str) -> None:
         self._max = max_workers
         self._name = name
-        self._queue: queue.SimpleQueue[tuple[concurrent.futures.Future[Any], Callable[[], Any]] | None] = (
-            queue.SimpleQueue()
-        )
+        self._queue: queue.SimpleQueue[
+            tuple[concurrent.futures.Future[Any], Callable[[], Any], Callable[[], None]] | None
+        ] = queue.SimpleQueue()
         self._idle = threading.Semaphore(0)
         self._lock = threading.Lock()
         self._threads = 0
         self._closed = False
 
-    def submit(self, fn: Callable[[], T]) -> concurrent.futures.Future[T]:
+    def submit(self, fn: Callable[[], T], finished: Callable[..., None], left: Callable[[], None]) -> Any:
+        """Run ``fn()``, then ``finished(future)``, then ``left()`` when the thread holds none of them any more."""
         future: concurrent.futures.Future[T] = concurrent.futures.Future()
+        future.add_done_callback(finished)
         with self._lock:
             if self._closed:
                 future.cancel()
                 return future
-            self._queue.put((future, fn))
+            self._queue.put((future, fn, left))
             if not self._idle.acquire(blocking=False) and self._threads < self._max:
                 self._threads += 1
                 threading.Thread(target=self._work, name=f"{self._name}_{self._threads}", daemon=True).start()
@@ -422,7 +541,7 @@ class _DaemonPool:
             item = self._queue.get()
             if item is None:
                 return
-            future, fn = item
+            future, fn, left = item
             if future.set_running_or_notify_cancel():
                 try:
                     result = fn()
@@ -430,7 +549,10 @@ class _DaemonPool:
                     future.set_exception(exc)
                 else:
                     future.set_result(result)
+                    del result
             del future, fn, item
+            left()
+            del left
             self._idle.release()
 
     def shutdown(self) -> None:
@@ -481,8 +603,9 @@ class NetPool(QObject):
             dropped: concurrent.futures.Future[T] = concurrent.futures.Future()
             dropped.cancel()
             return dropped
-        done_cb = _guarded(self.gui, on_done, owner)
-        error_cb = _guarded(self.gui, on_error or self._report_error, owner)
+        held = _Held(self.gui, fn, on_done, on_error, owner)
+        done_cb = _guarded(self.gui, on_done, owner, held)
+        error_cb = _guarded(self.gui, on_error or self._report_error, owner, held)
 
         def finished(future: concurrent.futures.Future[T]) -> None:
             if future.cancelled():
@@ -494,9 +617,7 @@ class NetPool(QObject):
             elif done_cb:
                 done_cb(future.result())
 
-        future = self._pool.submit(fn)
-        future.add_done_callback(finished)
-        return future
+        return self._pool.submit(fn, finished, held.let_go)
 
     def _report_error(self, exc: BaseException) -> None:
         logger.warning("background task failed: %s", exc)

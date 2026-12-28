@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from bflipper.core import paths
-from bflipper.core.archive import ArchiveStore, InvalidKeyName, KeyExists, KeyNotFound
-from bflipper.core.keys import FlipperFilePath, KeyType
+from bflipper.core.archive import ArchiveError, ArchiveStore, InvalidKeyName, KeyExists, KeyNotFound
+from bflipper.core.keys import FlipperFilePath, KeyType, index
+from bflipper.core.keys import store as store_module
 from bflipper.core.keys.diff import KeyWithHash, Manifest
+from bflipper.core.keys.store import storable_name
 
 CARD = FlipperFilePath("nfc", "Card.nfc")
 SHADOW = FlipperFilePath("nfc", "Card.shd")
@@ -144,10 +149,28 @@ def test_restore_all_and_delete_all(store: ArchiveStore) -> None:
     store.add_key(GATE, b"g")
     store.mark_deleted(CARD)
     store.mark_deleted(GATE)
-    assert sorted(str(p) for p in store.restore_all()) == ["nfc/Card.nfc", "subghz/Gate.sub"]
+    assert sorted(str(p) for p in store.restore_all().changed) == ["nfc/Card.nfc", "subghz/Gate.sub"]
     store.mark_deleted(CARD)
     store.delete_all()
     assert store.deleted_count() == 0 and [k.path for k in store.list_keys()] == [GATE]
+
+
+@pytest.mark.parametrize(
+    ("name", "stored"),
+    [
+        ("Gate", "Gate"),
+        ("Samsung_BN59-01315A+v1.2_LivingRoom", "Samsung_BN59-01315A+v1.2_LivingRoom"),
+        ("Télécommande", "Telecommande"),
+        ("a/b:c*?", "abc"),
+        (" .hidden. ", "hidden"),
+        ("CON", "CON_"),
+        ("車庫", "Key"),
+        ("", "Key"),
+    ],
+)
+def test_storable_name(store: ArchiveStore, name: str, stored: str) -> None:
+    assert storable_name(name) == stored
+    store.add_key(GATE.with_stem(stored), NFC)
 
 
 def test_find_available_path(store: ArchiveStore) -> None:
@@ -229,3 +252,153 @@ def test_sync_primitives(store: ArchiveStore) -> None:
     store.delete_file(CARD)
     assert store.get(CARD) is None and store.get(CARD, deleted=True) is not None
     store.delete_file(CARD)  # already gone: no error
+
+
+def test_leftover_shadow_never_becomes_part_of_another_key(store: ArchiveStore) -> None:
+    """A shadow file is a whole card, so one without its key is kept in the trash as a key."""
+    folder = store.root / "keys" / "nfc"
+    folder.mkdir(parents=True)
+    (folder / "Card.shd").write_bytes(b"left over 1")
+    assert store.add_key(CARD, NFC).extra_files == ()
+    (folder / "Badge.shd").write_bytes(b"left over 2")
+    badge = store.update_key(CARD, name="Badge")
+    assert badge.extra_files == ()
+    trash = store.root / "trash" / "nfc"
+    (trash / "Badge_1.shd").write_bytes(b"left over 3")
+    store.mark_deleted(badge.path)
+    trashed = {
+        key.path.name: (store.read(key.path, deleted=True), key.extra_files) for key in store.list_keys(deleted=True)
+    }
+    assert trashed.pop("Badge.nfc") == (NFC, ())
+    assert {content for content, _ in trashed.values()} == {b"left over 1", b"left over 2", b"left over 3"}
+    assert all(extras == () for _, extras in trashed.values())
+
+
+def test_synchronized_ignores_letter_case(store: ArchiveStore) -> None:
+    """The Flipper finds Card.nfc under the name CARD.nfc too, so it can still be emulated."""
+    store.add_key(CARD, NFC)
+    Manifest(keys=[KeyWithHash(CARD, md5(NFC))]).save(store.manifest_file("uid1"))
+    store.set_device("uid1")
+    assert store.update_key(CARD, name="CARD").synchronized
+
+
+# ------------------------------------------------------------------ many keys at once
+
+
+def in_use(monkeypatch: pytest.MonkeyPatch, *names: str) -> None:
+    """Another program holds these files open: Windows does not move them then."""
+    replace = os.replace
+
+    def held(source: Any, target: Any) -> None:
+        if Path(source).name in names:
+            raise PermissionError(13, "Permission denied", str(source))
+        replace(source, target)
+
+    monkeypatch.setattr(os, "replace", held)
+
+
+def test_many_changes_list_a_folder_and_write_the_index_once(
+    store: ArchiveStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keys = [FlipperFilePath("subghz", f"Key {number}.sub") for number in range(40)]
+    for path in keys:
+        store.add_key(path, str(path).encode(), note=path.stem)
+    Manifest(keys=store.hashes(KeyType.SUB_GHZ)).save(store.manifest_file("uid1"))
+    calls = {"listed": 0, "written": 0, "loaded": 0}
+
+    def counted(name: str, real: Any) -> Any:
+        def call(*args: Any) -> Any:
+            calls[name] += 1
+            return real(*args)
+
+        return call
+
+    monkeypatch.setattr(store_module, "_file_names", counted("listed", store_module._file_names))
+    monkeypatch.setattr(index, "write_atomic", counted("written", index.write_atomic))
+    monkeypatch.setattr(Manifest, "load", counted("loaded", Manifest.load))
+
+    def favorite(path: FlipperFilePath) -> None:
+        store.set_favorite(path, True)
+
+    for change in (favorite, store.mark_deleted, store.restore, store.mark_deleted, store.delete_forever):
+        calls.update(listed=0, written=0, loaded=0)
+        result = store.change_all(change, keys)
+        assert result.changed == keys and result.failed == []
+        assert calls["listed"] <= 2 and calls["written"] == 1 and calls["loaded"] <= 1
+        if change == store.restore:
+            assert [key.path for key in store.favorites()] == keys
+            assert {key.note for key in store.list_keys()} == {path.stem for path in keys}
+            manifest = store.manifest("uid1")
+            assert manifest is not None and manifest.keys == []
+    assert store.list_keys() == [] and store.deleted_count() == 0
+
+
+def test_many_changes_find_names_that_the_others_took(store: ArchiveStore) -> None:
+    """Deleted and restored in one go, with the same names in Deleted and in another letter case."""
+    lower = FlipperFilePath("subghz", "gate.sub")
+    for content in (b"1", b"2"):
+        store.add_key(GATE, content)
+        store.mark_deleted(GATE)
+    store.add_key(lower, b"3")
+    assert store.change_all(store.mark_deleted, [lower]).changed == [lower]
+    trashed = [key.path for key in store.list_keys(deleted=True)]
+    assert len(trashed) == 3
+    assert store.change_all(store.restore, trashed).changed == trashed
+    assert sorted(store.read(key.path) for key in store.list_keys()) == [b"1", b"2", b"3"]
+
+
+def test_a_file_in_use_keeps_its_key_whole_and_stops_no_other(
+    store: ArchiveStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other = FlipperFilePath("nfc", "Other.nfc")
+    for path in (CARD, other):
+        store.add_key(path, NFC, note=path.stem)
+        store.set_extra_file(path, b"dump of " + path.stem.encode())
+    with monkeypatch.context() as patch:
+        in_use(patch, "Card.shd")
+        result = store.change_all(store.mark_deleted, [CARD, other])
+        with pytest.raises(ArchiveError, match="could not be renamed"):
+            store.update_key(CARD, name="New")
+    assert result.changed == [other]
+    assert [(path, str(exc)) for path, exc in result.failed] == [
+        (CARD, "Card.nfc could not be deleted. Permission denied.")
+    ]
+    key = store.get(CARD)
+    assert key is not None and key.note == "Card" and key.extra_files == (SHADOW,)
+    assert [key.path for key in store.list_keys(deleted=True)] == [other]
+
+
+def test_a_key_that_moved_half_is_put_back_while_a_scanner_looks_at_it(
+    store: ArchiveStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One file of the key is in use for good; the other one, moved before, only for a moment."""
+    store.add_key(CARD, NFC)
+    store.set_extra_file(CARD, b"dump")
+    real, back = os.replace, []
+
+    def replace(source: Any, target: Any) -> None:
+        if Path(source).name == SHADOW.name:
+            raise PermissionError(13, "Permission denied", str(source))
+        if store.root / "trash" in Path(source).parents:
+            back.append(Path(source).name)
+            if len(back) < 3:
+                raise PermissionError(13, "Permission denied", str(source))
+        real(source, target)
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(os, "replace", replace)
+    with pytest.raises(ArchiveError, match="could not be deleted"):
+        store.mark_deleted(CARD)
+    assert store.read(CARD) == NFC and store.list_keys(deleted=True) == []
+
+
+def test_a_file_that_cannot_be_written_says_so(store: ArchiveStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    def full(_target: Path, _data: bytes) -> None:
+        raise OSError(28, "No space left on device")
+
+    store.add_key(CARD, NFC)
+    monkeypatch.setattr(store_module, "write_atomic", full)
+    with pytest.raises(ArchiveError, match=r"Gate.sub could not be saved. No space left on device."):
+        store.add_key(GATE, b"g")
+    with pytest.raises(ArchiveError, match=r"Card.shd could not be saved."):
+        store.set_extra_file(CARD, b"dump")

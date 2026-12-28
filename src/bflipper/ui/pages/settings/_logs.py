@@ -16,6 +16,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from bflipper.core import paths, runtime
+from bflipper.core.keys.atomic import replace_file
 
 __all__ = ["about_lines", "clear_folder", "export_logs", "folder_size", "suggested_name"]
 
@@ -62,7 +63,7 @@ def export_logs(dest: Path, device: Mapping[str, str] | None = None, *, log_dir:
             for path in sorted(folder.iterdir()):
                 if path.is_file():
                     archive.write(path, f"logs/{path.name}")
-        partial.replace(dest)
+        replace_file(partial, dest)
     finally:
         partial.unlink(missing_ok=True)
     return dest

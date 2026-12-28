@@ -1,7 +1,7 @@
 """Device page offscreen: header and actions, device info, Full info, firmware update, remote control.
 
 Plain ``QApplication`` + ``QTest`` (no pytest-qt). Device work runs on the fake Flipper; the
-update servers are a mocked ``httpx`` transport; dialogs are replaced with stubs. The firmware
+update server is a mocked ``httpx`` transport; dialogs are replaced with stubs. The firmware
 update runs against the fake Flipper only.
 """
 
@@ -9,13 +9,14 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import functools
 import hashlib
 import io
 import json
 import sys
 import tarfile
 import threading
-import time
+import zlib
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -23,10 +24,10 @@ from typing import Any
 import httpx
 import pytest
 import shiboken6
-from helpers import USB
+from helpers import USB, wait_until, wait_without_events
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QAbstractButton, QApplication, QPushButton
+from PySide6.QtWidgets import QAbstractButton, QApplication, QComboBox, QLabel, QPushButton
 
 from bflipper.core.cloud.firmware import Channel
 from bflipper.core.cloud.regions import REGION_FILE, REGIONS_URL, decode_region
@@ -34,7 +35,11 @@ from bflipper.core.connection import SYNC_WAIT_TEXT, UPDATE_WAIT_TEXT, Connectio
 from bflipper.core.device_service import Battery, DeviceInfo
 from bflipper.core.qt_bridge import DeviceController, NetPool
 from bflipper.core.settings import FIRMWARE_CHANNEL, FIRMWARE_NOTIFY, SavedDevice, SettingsStore
-from bflipper.flipper.errors import FlipperCancelled
+from bflipper.flipper.device import FlipperDevice
+from bflipper.flipper.errors import FlipperCancelled, FlipperDisconnected, FlipperTimeout
+from bflipper.flipper.testing import firmware as profiles
+from bflipper.flipper.testing.fake_flipper import FakeFlipper
+from bflipper.flipper.testing.firmware import FirmwareProfile
 from bflipper.ui.dialogs.changelog import ChangelogDialog
 from bflipper.ui.pages import AppContext, device_common, device_update, registered_pages
 from bflipper.ui.pages.device import DevicePage, storage_text
@@ -81,7 +86,7 @@ REGIONS = {
 
 
 class Server:
-    """Mocked update servers; records every URL."""
+    """Mocked update and region server; records every URL."""
 
     def __init__(self) -> None:
         self.seen: list[str] = []
@@ -100,16 +105,6 @@ class Server:
 
 
 # ------------------------------------------------------------------ fixtures and helpers
-
-
-def wait_until(predicate: Callable[[], Any], timeout: float = 10.0) -> None:
-    """Process Qt events until ``predicate()`` is true."""
-    deadline = time.monotonic() + timeout
-    while not predicate():
-        if time.monotonic() > deadline:
-            raise AssertionError("condition not met in time")
-        QApplication.processEvents()
-        time.sleep(0.005)  # QTest.qWait keeps the GIL and slows the device worker
 
 
 def click(button: QAbstractButton) -> None:
@@ -345,7 +340,8 @@ def test_update_offer_for_official_firmware(page: DevicePage, ctx: AppContext, s
     connect(ctx)
     card = page.update_card
     wait_until(lambda: card.check is not None)
-    assert card.form.layout().rowCount() == 1  # the channel only: there is one update server
+    assert card.findChildren(QComboBox) == [card.channel_box]  # whose firmware is no choice
+    assert "Firmware" not in [text.text() for text in card.form.findChildren(QLabel)]
     assert card.channel() is Channel.RELEASE  # unknown installed channel -> Release
     assert "Latest official firmware: <span" in card.target.text() and "Release 1.5.1</span>" in card.target.text()
     assert "#1C9E20" in card.target.text()  # the version in the Release channel's colour
@@ -363,34 +359,19 @@ def test_update_offer_for_official_firmware(page: DevicePage, ctx: AppContext, s
 
 
 @pytest.mark.parametrize(
-    ("fork", "notice"),
-    [
-        ("Momentum", "This Flipper runs Momentum firmware, and bFlipper updates official firmware only."),
-        ("Unleashed", "This Flipper runs Unleashed firmware, and bFlipper updates official firmware only."),
-        ("RM", "This Flipper runs RM firmware, and bFlipper updates official firmware only."),
-        ("", "This Flipper does not say which firmware it runs, and bFlipper updates official firmware only."),
-    ],
+    ("fork", "name"),
+    [("Momentum", "Momentum"), ("Unleashed", "Unleashed"), ("RM", "RogueMaster"), ("", "the installed")],
 )
-def test_other_firmware_gets_no_offer_and_one_notice(
-    page: DevicePage, ctx: AppContext, fake: Any, server: Server, fork: str, notice: str
-) -> None:
-    notes: list[str] = []
-    ctx.notify = notes.append  # type: ignore[misc]
-    FIRMWARE_NOTIFY.set(ctx.settings, True)
-    fake.fork = fork
-    connect(ctx)
-    card = page.update_card
-    wait_until(lambda: card.check is not None and card.check.release is not None)
-    assert card.check.other_firmware and not card.check.should_offer
-    assert card.description.text() == notice
-    assert card.update_button.text() == "Install official firmware"
-    assert server.seen == [OFFICIAL_URL] and notes == []
-
-
 def test_official_install_over_other_firmware_asks_first(
-    page: DevicePage, ctx: AppContext, fake: Any, server: Server, monkeypatch: pytest.MonkeyPatch
+    page: DevicePage,
+    ctx: AppContext,
+    fake: Any,
+    server: Server,
+    monkeypatch: pytest.MonkeyPatch,
+    fork: str,
+    name: str,
 ) -> None:
-    fake.fork = "Unleashed"
+    fake.fork = fork
     connect(ctx)
     card = page.update_card
     wait_until(lambda: card.update_button.isEnabled())
@@ -398,9 +379,333 @@ def test_official_install_over_other_firmware_asks_first(
     monkeypatch.setattr(device_common, "confirm", lambda _p, title, text, *_a: asked.append((title, text)) or False)
     click(card.update_button)
     assert [title for title, _text in asked] == ["Install firmware?"]
-    assert "This replaces Unleashed firmware with official firmware." in asked[0][1]
+    assert f"This replaces {name} firmware with official firmware." in asked[0][1]
     QTest.qWait(200)
     assert server.seen == [OFFICIAL_URL] and not card.busy
+
+
+# ------------------------------------------------------------------ official and other firmware
+
+
+class Flippers:
+    """A page on a simulated Flipper whose firmware changes when it restarts into its updater."""
+
+    def __init__(self, page: DevicePage, ctx: AppContext, first: FirmwareProfile) -> None:
+        self.page, self.ctx = page, ctx
+        self.fake = FakeFlipper(firmware=first)
+        #: The firmware the Flipper has after an update.
+        self.updated: FirmwareProfile | None = None
+        #: What the page told the user outside of it.
+        self.notes: list[str] = []
+        ctx.notify = self.notes.append  # type: ignore[misc]
+
+    def open(self, _target: SavedDevice) -> FlipperDevice:
+        if self.updated is not None and reboot_modes(self.fake) == [2]:
+            self.fake, before = FakeFlipper(firmware=self.updated), self.fake
+            for path in before.fs:
+                self.fake.fs[path] = before.fs[path]
+        return FlipperDevice.open("fake", serial_factory=self.fake.open_port, stream_screen=False)
+
+    @property
+    def card(self) -> device_update.UpdateCard:
+        return self.page.update_card
+
+
+@pytest.fixture
+def flippers(app: QApplication, server: Server) -> Iterator[Callable[[FirmwareProfile], Flippers]]:
+    """Makes a :class:`Flippers` for a firmware and connects it."""
+    made: list[Flippers] = []
+
+    def make(first: FirmwareProfile) -> Flippers:
+        def opener(target: SavedDevice) -> FlipperDevice:
+            return made[0].open(target)
+
+        settings, net = SettingsStore(), NetPool()
+        controller = DeviceController(settings, opener=opener, battery_interval=0, reconnect_delays=(0.05,))
+        context = AppContext(controller, net, settings, ThemeManager(app, "light"), lambda _s: None, lambda _t: None)
+        page = DevicePage(context)
+        page.resize(900, 1100)
+        page.show()
+        made.append(Flippers(page, context, first))
+        connect(context)
+        return made[0]
+
+    yield make
+    for flipper in made:
+        flipper.page.shutdown()
+        flipper.page.deleteLater()
+        flipper.ctx.controller.shutdown()
+        flipper.ctx.net.shutdown()
+        flipper.fake.shutdown()
+
+
+def _install_file(folder: str) -> bytes:
+    """An update package that passes the checks of the simulated firmware."""
+    loader = b"\x00\x20" * 600
+    crc = " ".join(f"{b:02X}" for b in zlib.crc32(loader).to_bytes(4, "little"))
+    manifest = (
+        "Filetype: Flipper firmware upgrade configuration\nVersion: 2\nInfo: new\nTarget: 7\n"
+        f"Loader: updater.bin\nLoader CRC: {crc}\nFirmware: firmware.dfu\n"
+    )
+    files = {"update.fuf": manifest.encode(), "updater.bin": loader, "firmware.dfu": b"F" * 900}
+    return _tgz(folder, files)
+
+
+#: What :func:`serve_official` publishes on each channel.
+VERSIONS = {Channel.RELEASE: "1.5.1", Channel.RELEASE_CANDIDATE: "1.6.0-rc", Channel.DEV: "7185455f"}
+
+
+def serve_official(server: Server, *channels: Channel) -> None:
+    """Let ``server`` publish firmware on ``channels``, in packages that a simulated firmware installs."""
+    entries = []
+    for channel in channels:
+        version = VERSIONS[channel]
+        package = _install_file(f"f7-update-{version}")
+        url = PACKAGE_URL.replace("1.5.1", version)
+        entry = _directory(version, url, hashlib.sha256(package).hexdigest())["channels"][0]
+        entries.append({**entry, "id": channel.value})
+        server.routes[url] = functools.partial(httpx.Response, 200, content=package)
+    server.routes[OFFICIAL_URL] = lambda: httpx.Response(200, json={"channels": entries})
+
+
+OLD_OFFICIAL = dataclasses.replace(profiles.OFFICIAL, version="1.4.3", branch="1.4.3")
+XTREME = dataclasses.replace(profiles.MOMENTUM, fork="Xtreme")
+NAMELESS = dataclasses.replace(profiles.OFFICIAL, fork="")
+
+
+def test_official_firmware_is_updated(
+    flippers: Callable[[FirmwareProfile], Flippers],
+    server: Server,
+    confirms: list[dict[str, str]],
+    messages: list[dict[str, str]],
+) -> None:
+    serve_official(server, Channel.RELEASE)
+    flipper = flippers(OLD_OFFICIAL)
+    flipper.updated = profiles.OFFICIAL
+    flipper.fake.fs["/ext/Manifest"] = b"V:0\n"
+    card = flipper.card
+    wait_until(lambda: card.check is not None)
+    assert card.check is not None and card.check.should_offer
+    assert "Release 1.4.3</span>" in card.installed.text() and "Release 1.5.1</span>" in card.target.text()
+    assert card.update_button.text() == "Update" and card.backup_button.isHidden()
+    assert card.description.text() == "Update the Flipper to the latest version."
+    assert server.seen == [OFFICIAL_URL]
+
+    click(card.update_button)
+    assert confirms[0]["title"] == "Update firmware?"
+    assert "Release 1.5.1 will be installed on" in confirms[0]["text"] and "replaces" not in confirms[0]["text"]
+    wait_until(lambda: bool(messages), timeout=20)
+    assert messages[-1]["title"] == "Update successful"
+    assert PACKAGE_URL in server.seen and not flipper.fake.crashes
+    assert decode_region(flipper.fake.fs[REGION_FILE])[0] == "NL"
+    wait_until(lambda: card.update_button.text() == "Up to date")
+
+
+@pytest.mark.parametrize(
+    ("firmware", "installed", "notice"),
+    [
+        pytest.param(
+            profiles.MOMENTUM,
+            "Release mntm-012",
+            "This Flipper runs Momentum firmware, which bFlipper does not update.",
+            id="momentum",
+        ),
+        pytest.param(
+            profiles.UNLEASHED,
+            "Release unlshd-098",
+            "This Flipper runs Unleashed firmware, which bFlipper does not update.",
+            id="unleashed",
+        ),
+        pytest.param(
+            profiles.ROGUEMASTER,
+            "rm-420",
+            "This Flipper runs RogueMaster firmware, which bFlipper does not update.",
+            id="roguemaster",
+        ),
+        pytest.param(
+            XTREME, "mntm-012", "This Flipper runs Xtreme firmware, which bFlipper does not update.", id="xtreme"
+        ),
+        pytest.param(
+            NAMELESS,
+            "Release 1.5.1",
+            "This Flipper does not say which firmware it runs, so bFlipper cannot update it.",
+            id="no name",
+        ),
+    ],
+)
+def test_other_firmware_gets_no_offer_and_one_notice(
+    flippers: Callable[[FirmwareProfile], Flippers],
+    server: Server,
+    firmware: FirmwareProfile,
+    installed: str,
+    notice: str,
+) -> None:
+    flipper = flippers(firmware)
+    card = flipper.card
+    FIRMWARE_NOTIFY.set(flipper.ctx.settings, True)
+    wait_until(lambda: card.check is not None)
+    card._evaluate()
+    assert f"{installed}</span>" in card.installed.text()
+    assert card.check is not None and card.check.release is not None
+    assert card.check.other_firmware and not card.check.should_offer
+    assert card.description.text() == f"{notice} Installing official firmware replaces it."
+    assert card.update_button.text() == "Install official firmware" and card.update_button.isEnabled()
+    assert not card.backup_button.isHidden() and card.backup_button.isEnabled()
+    assert card.backup_button.text() == "Back up first..."
+    assert card.findChildren(QComboBox) == [card.channel_box]
+    assert server.seen == [OFFICIAL_URL] and flipper.notes == []
+
+
+@pytest.mark.parametrize(
+    ("firmware", "name"),
+    [
+        pytest.param(profiles.MOMENTUM, "Momentum", id="momentum"),
+        pytest.param(profiles.UNLEASHED, "Unleashed", id="unleashed"),
+        pytest.param(profiles.ROGUEMASTER, "RogueMaster", id="roguemaster"),
+        pytest.param(NAMELESS, "the installed", id="no name"),
+    ],
+)
+def test_official_firmware_replaces_other_firmware(
+    flippers: Callable[[FirmwareProfile], Flippers],
+    server: Server,
+    confirms: list[dict[str, str]],
+    messages: list[dict[str, str]],
+    firmware: FirmwareProfile,
+    name: str,
+) -> None:
+    serve_official(server, Channel.RELEASE)
+    flipper = flippers(firmware)
+    flipper.updated = profiles.OFFICIAL
+    card = flipper.card
+    wait_until(lambda: card.check is not None)
+    click(card.update_button)
+    assert (confirms[0]["title"], confirms[0]["ok"]) == ("Install firmware?", "Install")
+    assert "Release 1.5.1 will be installed on" in confirms[0]["text"]
+    assert f"This replaces {name} firmware with official firmware." in confirms[0]["text"]
+    wait_until(lambda: bool(messages), timeout=20)
+    assert messages[-1]["title"] == "Update successful"
+    assert PACKAGE_URL in server.seen and not flipper.fake.crashes
+    # Official firmware needs the region, also on a Flipper whose firmware did not (Unleashed).
+    assert decode_region(flipper.fake.fs[REGION_FILE])[0] == "NL"
+    wait_until(lambda: card.check is not None and not card.check.other_firmware)
+    assert card.backup_button.isHidden()
+
+
+def test_channels_without_a_version_cannot_be_picked(
+    flippers: Callable[[FirmwareProfile], Flippers], server: Server
+) -> None:
+    serve_official(server, Channel.RELEASE, Channel.DEV)
+    card = flippers(OLD_OFFICIAL).card
+    wait_until(lambda: card.check is not None)
+    box = card.channel_box
+    enabled = {
+        channel: bool(box.model().flags(box.model().index(box.findData(channel.value), 0)) & Qt.ItemFlag.ItemIsEnabled)
+        for channel in (Channel.RELEASE, Channel.RELEASE_CANDIDATE, Channel.DEV, Channel.CUSTOM)
+    }
+    assert enabled == {
+        Channel.RELEASE: True,
+        Channel.RELEASE_CANDIDATE: False,
+        Channel.DEV: True,
+        Channel.CUSTOM: True,
+    }
+
+
+def test_new_firmware_notice_is_shown_once(flippers: Callable[[FirmwareProfile], Flippers]) -> None:
+    flipper = flippers(OLD_OFFICIAL)
+    card = flipper.card
+    wait_until(lambda: card.check is not None)
+    assert flipper.notes == []  # off by default
+    FIRMWARE_NOTIFY.set(flipper.ctx.settings, True)
+    card._evaluate()
+    card._evaluate()
+    assert flipper.notes == ["Firmware Release 1.5.1 is available. Update it on the Device page."]
+
+
+def test_an_update_server_that_is_down_leaves_the_file(
+    flippers: Callable[[FirmwareProfile], Flippers], server: Server
+) -> None:
+    def offline() -> httpx.Response:
+        raise httpx.ConnectError("offline")
+
+    server.routes[OFFICIAL_URL] = offline
+    card = flippers(OLD_OFFICIAL).card
+    wait_until(lambda: card.error_panel.isVisibleTo(card))
+    card.channel_box.setCurrentIndex(card.channel_box.findData(Channel.CUSTOM.value))
+    assert card.update_button.text() == "Choose file..." and card.update_button.isEnabled()
+    assert not card.error_panel.isVisibleTo(card)
+    card.channel_box.setCurrentIndex(card.channel_box.findData(Channel.RELEASE.value))
+    assert card.error_panel.isVisibleTo(card) and not card.update_button.isEnabled()
+    serve_official(server, Channel.RELEASE)
+    click(card.retry_button)
+    wait_until(lambda: card.update_button.text() == "Update")
+    assert not card.error_panel.isVisibleTo(card)
+
+
+def test_update_file_without_the_internet(
+    page: DevicePage,
+    ctx: AppContext,
+    fake: Any,
+    server: Server,
+    confirms: list[dict[str, str]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def offline() -> httpx.Response:
+        raise httpx.ConnectError("offline")
+
+    server.routes[REGIONS_URL] = server.routes[OFFICIAL_URL] = offline
+    archive = tmp_path / "custom.tgz"
+    archive.write_bytes(_tgz("f7-update-custom", {"update.fuf": b"Filetype: x\n"}))
+    monkeypatch.setattr(device_common, "pick_files", lambda *_a: [archive])
+    connect(ctx)
+    card = page.update_card
+    card.channel_box.setCurrentIndex(card.channel_box.findData(Channel.CUSTOM.value))
+    click(card.update_button)
+    wait_until(lambda: card.status.is_error, timeout=20)  # the Flipper has no region data
+    assert "Cannot reach the region server" in card.status.text() and reboot_modes(fake) == []
+    page.show_overview()
+
+    fake.fs[REGION_FILE] = b"\x0a\x02NL"
+    click(card.update_button)
+    wait_until(lambda: reboot_modes(fake) == [2], timeout=20)
+    assert decode_region(fake.fs[REGION_FILE])[0] == "NL"
+    done = "The Flipper reconnected after the update. Region data was not refreshed."
+    wait_until(lambda: card.status.text() == done, timeout=20)
+
+
+def test_a_flipper_that_does_not_restart_is_not_a_failed_update(
+    page: DevicePage,
+    ctx: AppContext,
+    fake: Any,
+    server: Server,
+    confirms: list[dict[str, str]],
+    messages: list[dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connect(ctx)
+    card = page.update_card
+    wait_until(lambda: card.update_button.isEnabled())
+    reboot = FlipperDevice.reboot
+
+    def broken(_device: FlipperDevice, _mode: str = "os") -> None:
+        raise FlipperTimeout("write timed out")
+
+    monkeypatch.setattr(FlipperDevice, "reboot", broken)
+    click(card.update_button)
+    screen = page.update_screen
+    wait_until(lambda: screen.failed, timeout=20)
+    assert screen.title.text() == "Restart your Flipper"
+    for text in (screen.failure.text(), card.status.text()):
+        assert "accepted the update but did not restart" in text
+        assert "keeps its current firmware" not in text and "Update failed" not in text
+    assert not card.busy and not messages
+    # The user restarts it: the card waits for the result as after any other update.
+    monkeypatch.setattr(FlipperDevice, "reboot", reboot)
+    ctx.controller.submit(lambda device, _ctx: device.reboot("update"))
+    wait_until(lambda: card.awaiting_reconnect or bool(messages), timeout=20)
+    wait_until(lambda: bool(messages), timeout=20)
+    assert messages[-1]["title"] == "Update failed"  # the simulated Flipper comes back with its old version
+    assert page.stack.currentWidget() is page.overview
 
 
 def test_settings_naming_a_removed_source_fall_back_to_official(
@@ -652,9 +957,11 @@ def test_remote_control_screen_and_buttons(page: DevicePage, ctx: AppContext, fa
 
     remote.tracker.long_ms = 50
     QTest.mousePress(remote.buttons["left"], Qt.MouseButton.LeftButton)
-    QTest.qWait(150)
-    QTest.mouseRelease(remote.buttons["left"], Qt.MouseButton.LeftButton)
     wait_until(lambda: fake.received_inputs[-3:] == [(3, 0), (3, 3), (3, 1)])  # LEFT press, long, release
+    sent = len(fake.received_inputs)
+    QTest.mouseRelease(remote.buttons["left"], Qt.MouseButton.LeftButton)
+    ctx.controller.submit(lambda _device, _ctx: None).wait(10)
+    assert len(fake.received_inputs) == sent  # letting go sends nothing more
 
     click(next(b for b in remote.findChildren(QPushButton) if b.text() == "Back to device"))
     assert page.stack.currentWidget() is page.overview
@@ -679,7 +986,7 @@ def test_press_tracker_short_and_long(app: QApplication) -> None:
     tracker.down("ok")  # key repeat while held
     tracker.up("ok")
     tracker.down("up")
-    QTest.qWait(120)
+    wait_until(lambda: len(got) > 1)
     tracker.up("up")
     tracker.up("down")  # never went down
     assert got == [("ok", "short"), ("up", "long")]
@@ -1036,8 +1343,12 @@ def test_restarting_goes_away_when_the_flipper_is_back(
     monkeypatch.setattr(device_common, "confirm", lambda *_a: True)
     states: list[ConnectionState] = []
     ctx.controller.state_changed.connect(lambda status: states.append(status.state))
+    notes: list[str] = []
+    note = page._note
+    monkeypatch.setattr(page, "_note", lambda *args, **kw: (note(*args, **kw), notes.append(page.status.text())))
     click(page.restart_button)
-    wait_until(lambda: page.status.text() == "Restarting...")
+    # Both are over in a moment here: a wait for the text itself can come too late.
+    wait_until(lambda: "Restarting..." in notes)
     wait_until(lambda: page._status.is_connected and ConnectionState.CONNECTING in states)
     assert page.status.text() == ""
     # While it was away the page said "connecting" all the time, and offered Disconnect, never Connect.
@@ -1221,3 +1532,238 @@ def test_update_holds_the_flipper_everywhere(page: DevicePage, ctx: AppContext) 
     page.update_card._set_busy(False)
     assert ctx.controller.exclusive == "" and sidebar._toggle.isEnabled() and page.forget_button.isEnabled()
     sidebar.deleteLater()
+
+
+# ------------------------------------------------------------------ the card after another choice or a broken update
+
+
+def select_channel(card: device_update.UpdateCard, channel: Channel) -> None:
+    card.channel_box.setCurrentIndex(card.channel_box.findData(channel.value))
+
+
+def reconnect(flipper: Flippers) -> None:
+    """Disconnect and connect again, until the card has checked for updates."""
+    flipper.ctx.controller.disconnect_device()
+    wait_until(lambda: flipper.card._info is None)
+    flipper.ctx.controller.connect_device()
+    wait_until(lambda: flipper.card.check is not None)
+
+
+@pytest.mark.parametrize(
+    ("firmware", "selected"),
+    [
+        pytest.param(profiles.OFFICIAL_DEV, Channel.DEV, id="official"),
+        pytest.param(profiles.MOMENTUM_DEV, Channel.RELEASE, id="momentum"),
+        pytest.param(profiles.UNLEASHED_DEV, Channel.RELEASE, id="unleashed"),
+    ],
+)
+def test_the_installed_channel_counts_for_official_firmware_only(
+    flippers: Callable[[FirmwareProfile], Flippers], server: Server, firmware: FirmwareProfile, selected: Channel
+) -> None:
+    """A development build of other firmware is no reason to start with one of official firmware."""
+    serve_official(server, *VERSIONS)
+    flipper = flippers(firmware)
+    card = flipper.card
+    wait_until(lambda: card.check is not None)
+    assert card.channel() is selected and FIRMWARE_CHANNEL.get(flipper.ctx.settings) == "auto"
+    select_channel(card, Channel.RELEASE_CANDIDATE)  # the user's own choice counts for every firmware
+    assert "Release candidate 1.6.0</span>" in card.target.text() and card.update_button.isEnabled()
+    assert FIRMWARE_CHANNEL.get(flipper.ctx.settings) == "release-candidate"
+    reconnect(flipper)
+    assert card.channel() is Channel.RELEASE_CANDIDATE
+
+
+@pytest.mark.parametrize(
+    ("firmware", "button"),
+    [
+        pytest.param(OLD_OFFICIAL, "Update", id="official"),
+        pytest.param(profiles.MOMENTUM, "Install official firmware", id="momentum"),
+    ],
+)
+def test_a_saved_channel_without_a_version_does_not_hide_the_firmware(
+    flippers: Callable[[FirmwareProfile], Flippers], server: Server, firmware: FirmwareProfile, button: str
+) -> None:
+    """There is not always a release candidate."""
+    serve_official(server, Channel.RELEASE, Channel.DEV)
+    flipper = flippers(firmware)
+    wait_until(lambda: flipper.card.check is not None)
+    FIRMWARE_CHANNEL.set(flipper.ctx.settings, "release-candidate")
+    flipper.card._directory = None
+    for _ in range(2):  # with the list still to load, and with the list there
+        reconnect(flipper)
+        assert (flipper.card.channel(), flipper.card.update_button.text()) == (Channel.RELEASE, button)
+    assert FIRMWARE_CHANNEL.get(flipper.ctx.settings) == "release-candidate"
+
+
+@pytest.mark.parametrize("way", ["update server", "file"])
+def test_retry_installs_the_firmware_that_failed(
+    flippers: Callable[[FirmwareProfile], Flippers],
+    server: Server,
+    confirms: list[dict[str, str]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    way: str,
+) -> None:
+    """The reconnect after a broken copy selects the channel of the settings again."""
+    serve_official(server, Channel.RELEASE, Channel.DEV)
+    archive = tmp_path / "custom.tgz"
+    archive.write_bytes(_install_file("f7-update-custom"))
+    monkeypatch.setattr(device_common, "pick_files", lambda *_a: [archive])
+    flipper = flippers(profiles.MOMENTUM)
+    flipper.updated = profiles.OFFICIAL
+    before, card, screen = flipper.fake, flipper.card, flipper.page.update_screen
+    wait_until(lambda: card.check is not None)
+    if way == "file":
+        select_channel(card, Channel.CUSTOM)
+    what, folder = ("custom.tgz", "f7-update-custom") if way == "file" else ("Release 1.5.1", "f7-update-1.5.1")
+    write = FlipperDevice.storage_write
+
+    def cable_pulled(device: FlipperDevice, path: str, data: bytes, **kw: Any) -> Any:
+        if path.startswith("/ext/update"):
+            device.transport.abort()
+        return write(device, path, data, **kw)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(FlipperDevice, "storage_write", cable_pulled)
+        click(card.update_button)
+        FIRMWARE_CHANNEL.set(flipper.ctx.settings, "development")  # on the Settings page
+        wait_until(lambda: screen.failed, timeout=20)
+    wait_until(lambda: flipper.ctx.controller.status.is_connected and card.check is not None, timeout=20)
+    assert screen.version.text() == what and card.channel() is Channel.DEV
+    assert reboot_modes(before) == []
+    click(screen.retry_button)
+    assert len(confirms) == 2 and confirms[1] == confirms[0]
+    assert f"{what} will be installed" in confirms[1]["text"] and screen.version.text() == what
+    wait_until(lambda: reboot_modes(before) == [2], timeout=20)
+    assert f"/ext/update/{folder}/update.fuf" in before.fs
+    assert FIRMWARE_CHANNEL.get(flipper.ctx.settings) == "development"  # a retry is no new choice
+    wait_until(lambda: "after the update" in card.status.text() or "successful" in card.status.text(), timeout=20)
+
+
+@pytest.mark.parametrize("how", ["link lost", "disconnected"])
+def test_an_update_that_waits_for_the_restart_is_not_a_failed_one(
+    page: DevicePage,
+    ctx: AppContext,
+    fake: Any,
+    confirms: list[dict[str, str]],
+    messages: list[dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+    how: str,
+) -> None:
+    """The link breaks after "Restart your Flipper" (or before, and that is why it did not restart)."""
+    pointer = "/ext/.fupdate"
+    connect(ctx)
+    card, screen = page.update_card, page.update_screen
+    wait_until(lambda: card.update_button.isEnabled())
+    reboot = FlipperDevice.reboot
+
+    def broken(device: FlipperDevice, _mode: str = "os") -> None:
+        fake.fs[pointer] = b"/ext/update/f7-update-1.5.1/update.fuf"  # as the firmware does when it accepts
+        if how == "link lost":
+            device.transport.abort()
+        raise FlipperTimeout("write timed out")
+
+    monkeypatch.setattr(FlipperDevice, "reboot", broken)
+    infos: list[Any] = []
+    ctx.controller.info.connect(infos.append)
+    click(card.update_button)
+    if how == "disconnected":
+        wait_until(lambda: screen.failed, timeout=20)
+        ctx.controller.disconnect_device()
+        wait_until(lambda: not page._status.is_connected and card._info is None)
+        assert page.status.text() == (
+            "The Flipper installs the update when it restarts. Connect it again to see the result."
+        )
+        infos.clear()
+        ctx.controller.connect_device()
+    wait_until(lambda: infos and ctx.controller.status.is_connected and not card.awaiting_reconnect, timeout=20)
+    wait_until(lambda: "accepted the update but did not restart" in card.status.text(), timeout=20)
+    assert page.stack.currentWidget() is screen and screen.title.text() == "Restart your Flipper"
+    assert messages == [] and card.update_button.isVisibleTo(card)
+
+    # Now it restarts. The updater deletes the pointer; the simulated Flipper has its old version then.
+    monkeypatch.setattr(FlipperDevice, "reboot", reboot)
+    del fake.fs[pointer]
+    ctx.controller.submit(lambda device, _ctx: device.reboot("update"))
+    wait_until(lambda: bool(messages), timeout=20)
+    assert messages[-1]["title"] == "Update failed" and page.stack.currentWidget() is page.overview
+    messages.clear()
+    ctx.controller.disconnect_device()  # told once
+    wait_until(lambda: card._info is None)
+    connect(ctx)
+    wait_until(lambda: card.check is not None)
+    assert messages == []
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["", "the window is late"])
+@pytest.mark.parametrize("accepted", [True, False])
+def test_a_link_that_breaks_while_the_flipper_takes_the_update(
+    page: DevicePage,
+    ctx: AppContext,
+    fake: Any,
+    confirms: list[dict[str, str]],
+    messages: list[dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+    accepted: bool,
+    late: bool,
+) -> None:
+    """Nobody knows yet whether it took the update. The next connect tells."""
+    connect(ctx)
+    card, screen = page.update_card, page.update_screen
+    wait_until(lambda: card.update_button.isEnabled())
+    texts: list[str] = []
+    show_failure = screen.show_failure
+    monkeypatch.setattr(
+        screen, "show_failure", lambda text, *args, **kw: (texts.append(text), show_failure(text, *args, **kw))
+    )
+
+    def broken(device: FlipperDevice, _path: str) -> None:
+        if accepted:
+            fake.fs["/ext/.fupdate"] = b"/ext/update/f7-update-1.5.1/update.fuf"
+        device.transport.abort()
+        raise FlipperDisconnected("the cable")
+
+    monkeypatch.setattr(FlipperDevice, "update", broken)
+    if late:  # the Flipper is connected again before the window hears that the link broke
+        failed = card._failed
+
+        def hold_up(exc: BaseException) -> None:
+            wait_without_events(lambda: ctx.controller.status.is_connected)
+            failed(exc)
+
+        monkeypatch.setattr(card, "_failed", hold_up)
+    click(card.update_button)
+    wait_until(lambda: bool(texts), timeout=20)
+    assert "It may install it at its next restart" in texts[0] and "keeps its current firmware" not in texts[0]
+    if accepted:
+        wait_until(lambda: "accepted the update but did not restart" in card.status.text(), timeout=20)
+        assert messages == []
+    else:
+        wait_until(lambda: bool(messages), timeout=20)
+        assert messages[-1]["title"] == "Update failed"
+
+
+def test_a_file_on_unleashed_needs_no_region_data(
+    flippers: Callable[[FirmwareProfile], Flippers],
+    server: Server,
+    confirms: list[dict[str, str]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unleashed needs no region data, but the firmware in the file may: it goes on and says so."""
+
+    def offline() -> httpx.Response:
+        raise httpx.ConnectError("offline")
+
+    flipper = flippers(profiles.UNLEASHED)
+    before, card = flipper.fake, flipper.card
+    flipper.updated = profiles.OFFICIAL
+    server.routes[REGIONS_URL] = offline
+    archive = tmp_path / "flipper-z-f7-update-1.5.1.tgz"
+    archive.write_bytes(_install_file("f7-update-1.5.1"))
+    monkeypatch.setattr(device_common, "pick_files", lambda *_a: [archive])
+    select_channel(card, Channel.CUSTOM)
+    click(card.update_button)
+    wait_until(lambda: "reconnected after the update" in card.status.text(), timeout=20)
+    assert reboot_modes(before) == [2] and REGION_FILE not in before.fs
+    assert "No region data was written. Official firmware and Momentum send no Sub-GHz signals" in card.status.text()

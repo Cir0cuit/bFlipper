@@ -109,7 +109,8 @@ class UpdateController(QObject):
         notify: ``notify(text, action_text="", action=None, *, error=False, duration_ms=0)``, the
             window's notices.
         quit_app: quits bFlipper in the normal way (after an AppImage was replaced).
-        exclusive: why the Flipper must not be disturbed now (a firmware update), or ``""``.
+        exclusive: what a restart of bFlipper would cut off now (a firmware update, a file transfer, an
+            app install), or ``""``.
         updater: the updater to use; one is created when left out.
         kind: the kind of copy; defaults to the updater's.
         clock: seconds since the epoch, for "once a day".
@@ -184,7 +185,7 @@ class UpdateController(QObject):
             parent_widget=window,
             notify=window.notify,
             quit_app=window.quit_app,
-            exclusive=lambda: str(getattr(window.controller, "exclusive", "") or ""),
+            exclusive=window.busy_reason,
             parent=window,
         )
         for page in window.pages:

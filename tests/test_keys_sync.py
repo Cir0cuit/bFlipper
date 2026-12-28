@@ -32,7 +32,7 @@ BUTTON = FlipperFilePath("ibutton", "Door.ibtn")
 
 
 def open_device(fake: Any) -> FlipperDevice:
-    return FlipperDevice.open("fake", serial_factory=lambda _port: fake, stream_screen=False)
+    return FlipperDevice.open("fake", serial_factory=fake.open_port, stream_screen=False)
 
 
 @pytest.fixture
@@ -144,7 +144,7 @@ def test_conflict_renames_the_local_copy(
     bump(fake)
     store.update_key(GARAGE, content=b"local version\n")
     result = sync.run(device, device_id="uid1")
-    assert result.restarts == 1 and result.ok
+    assert result.renamed == [("subghz/Garage.sub", "subghz/Garage_1.sub")] and result.ok
     renamed = FlipperFilePath("subghz", "Garage_1.sub")
     assert store.read(GARAGE) == b"flipper version\n"
     assert store.read(renamed) == b"local version\n"
@@ -162,8 +162,12 @@ def test_shadow_conflict_flipper_wins(
     bump(fake)
     store.set_extra_file(CARD, b"shadow local\n")
     result = sync.run(device, device_id="uid1")
-    assert result.restarts == 0
+    assert result.renamed == []
     assert store.read(CARD.with_extension("shd")) == b"shadow flipper\n"
+    # What was changed here is not lost: the key as it was is in Deleted.
+    assert result.kept_copies == ["nfc/Card.nfc"]
+    assert store.read(CARD.with_extension("shd"), deleted=True) == b"shadow local\n"
+    assert store.read(CARD, deleted=True) == store.read(CARD)
 
 
 def test_flipper_edit_wins_over_local_delete(
@@ -357,7 +361,7 @@ def test_names_differing_in_case_are_one_key(
     store.add_key(FlipperFilePath("subghz", "Gate.sub"), b"local A\n")
     fake.fs["/ext/subghz/gate.sub"] = b"flipper B\n"
     result = sync.run(device, device_id="uid1")
-    assert result.ok and result.restarts == 1
+    assert result.ok and result.renamed == [("subghz/Gate.sub", "subghz/Gate_1.sub")]
     local = {k.path.name: store.read(k.path) for k in store.list_keys(KeyType.SUB_GHZ)}
     assert sorted(local.values()) == [b"flipper B\n", b"local A\n"]  # nothing lost
     assert sorted(n.casefold() for n in local) == ["gate.sub", "gate_1.sub"]
@@ -376,7 +380,7 @@ def test_flipper_change_lands_on_the_local_name_of_another_case(
     fake.fs["/ext/subghz/GARAGE.sub"] = b"edited on flipper\n"
     bump(fake)
     result = sync.run(device, device_id="uid1")
-    assert result.ok and result.restarts == 0
+    assert result.ok and result.renamed == []
     keys = store.list_keys(KeyType.SUB_GHZ)
     assert len(keys) == 1 and store.read(keys[0].path) == b"edited on flipper\n"
     assert store.list_keys(deleted=True) == []
@@ -418,12 +422,17 @@ def test_cancelled_favorites_write_keeps_the_old_file(
     assert not any(".tmp" in path for path in fake.fs)
 
 
-def test_missing_favorites_file_does_not_clear_the_favorites(
+def test_missing_favorites_file_on_an_unknown_card_does_not_clear_the_favorites(
     fake: Any, device: FlipperDevice, store: ArchiveStore, sync: Synchronizer
 ) -> None:
     fake.fs[FAVORITES_PATH] = b"/ext/apps/Games/snake.fap\n/ext/infrared/TV.ir\n"
     sync.run(device, device_id="uid1")
-    del fake.fs[FAVORITES_PATH]  # lost to an interrupted write or a fresh SD card
+    manifest = store.manifest("uid1")
+    assert manifest is not None
+    manifest.card_id = ""  # written before bFlipper knew card ids
+    manifest.save(store.manifest_file("uid1"))
+    del fake.fs[FAVORITES_PATH]
+    del fake.fs[CARD_ID_PATH]
     bump(fake)
     assert sync.run(device, device_id="uid1").ok
     assert [k.path for k in store.favorites()] == [TV]
@@ -460,7 +469,7 @@ def test_interrupted_upload_never_replaces_the_key_on_the_flipper(
     monkeypatch.setattr(device, "storage_write", real_write)
     bump(fake)
     result = sync.run(device, device_id="uid1")
-    assert result.ok and result.restarts == 0
+    assert result.ok and result.renamed == []
     path = CARD if new_key else GARAGE
     assert fake.fs[path.path_on_flipper] == store.read(path)
     assert store.read(path).startswith(b"Filetype:") and store.read(path).endswith(b"\n")

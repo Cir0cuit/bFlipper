@@ -1,4 +1,5 @@
-"""Licences dialog: bFlipper's licence, the ported Android code, the IR data and the libraries.
+"""Licences dialog: bFlipper's licence, the ported Android code, the method of Mfkey32, the IR data,
+the protocol and font data and the libraries.
 
 A release build carries the libraries and their licence texts (``packaging/third_party.py``
 puts the texts in the folder ``licenses`` of the bundle); the dialog names that folder. A run
@@ -30,6 +31,12 @@ Copyright (c) 2026 Cir0cuit. GNU General Public License version 3 (GPL-3.0-only)
 bFlipper ports behaviour, texts and the device pictures of the
 [Flipper Android App](https://github.com/flipperdevices/Flipper-Android-App),
 Copyright (c) 2020 Flipper Zero, MIT License.
+
+## Mfkey32
+
+Mfkey32 calculates keys with the method of [mfkey32v2](https://github.com/equipter/mfkey32v2) and
+its library crapto1, Copyright (C) 2008-2014 bla and the Proxmark3 contributors, GPL-3.0-or-later.
+bFlipper's calculation is written anew in Python.
 
 ## Infrared remote data
 

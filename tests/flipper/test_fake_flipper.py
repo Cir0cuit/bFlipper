@@ -443,6 +443,101 @@ def test_replug_leaves_open_handle_stale(fake: FakeFlipper) -> None:
     read_until(fake, PROMPT)
 
 
+def test_one_program_at_a_time_has_the_port(fake: FakeFlipper) -> None:
+    port = fake.open_port("fake")
+    sync(fake)
+    with pytest.raises(serial.SerialException, match="exclusively lock"):
+        fake.open_port()
+    port.write(b"uptime\r")
+    assert b"Uptime" in read_until(port, PROMPT), "the first program was not disturbed"
+    port.close()
+    fake.open_port()
+    sync(fake)
+    fake.disconnect()
+    with pytest.raises(serial.SerialException, match="No such file"):
+        fake.open_port()
+    fake.reconnect()
+    fake.open_port()  # another port: nobody has it
+    read_until(fake, PROMPT)
+
+
+@pytest.mark.parametrize("end", ["unplugged", "closed"])
+def test_a_late_close_leaves_the_next_connection_alone(fake: FakeFlipper, end: str) -> None:
+    """The thread that hears of an unplugged cable closes its port when it gets to run, perhaps after the next open."""
+    old = fake.open_port()
+    if end == "unplugged":
+        fake.disconnect()
+        fake.reconnect()
+    else:
+        old.close()
+    new = fake.open_port()
+    read_until(new, PROMPT)
+    old.close()
+    assert new.is_open and not old.is_open
+    for use in (lambda: old.write(b"\r"), lambda: old.read(1), lambda: old.in_waiting, old.reset_input_buffer):
+        with pytest.raises(serial.SerialException):
+            use()
+    with pytest.raises(serial.SerialException):
+        old.dtr = False
+    new.write(b"uptime\r")
+    assert b"Uptime" in read_until(new, PROMPT)
+
+
+def test_a_read_that_waits_gets_nothing_of_the_next_connection(fake: FakeFlipper) -> None:
+    old = fake.open_port()
+    old.timeout = 10.0
+    sync(fake)
+    got: list[object] = []
+
+    def read() -> None:
+        try:
+            got.append(old.read(1))
+        except serial.SerialException as exc:
+            got.append(exc)
+
+    reader = threading.Thread(target=read)
+    reader.start()
+    time.sleep(0.05)  # it waits in read()
+    with fake._lock:  # it gets to run only after the port was opened again
+        old.close()
+        new = fake.open_port()
+    reader.join(10)
+    assert len(got) == 1 and isinstance(got[0], serial.SerialException)
+    assert PROMPT in read_until(new, PROMPT)
+
+
+def test_opening_the_port_does_not_end_what_the_flipper_does(fake: FakeFlipper) -> None:
+    """The card is read to the end also when the port is opened and DTR is cycled meanwhile."""
+    sync(fake)
+    fake.storage_delay = 0.6
+    started = time.perf_counter()
+    fake.write(b"storage list /ext\r")
+    read_until(fake, b"update")
+    fake.close()
+    fake.open_port()
+    fake.dtr = False
+    fake.dtr = True
+    read_until(fake, PROMPT)
+    assert time.perf_counter() - started >= 0.6
+
+
+@pytest.mark.parametrize("how", ["close", "dtr"])
+def test_a_request_sent_before_the_port_closes_is_carried_out(fake: FakeFlipper, how: str) -> None:
+    """Nobody waits for an answer to a restart: the port closes at once. ``rpc.c`` empties its buffer first."""
+    sync(fake)
+    rpc = Rpc(fake)
+    rpc.enter()
+    request = flipper_pb2.Main()
+    request.system_reboot_request.mode = system_pb2.RebootRequest.OS
+    with fake._lock:  # its thread does not get to run before the port is closed
+        rpc.send(request)
+        if how == "close":
+            fake.close()
+        else:
+            fake.dtr = False
+    assert fake.reboots == [1]
+
+
 def test_closed_port_raises(fake: FakeFlipper) -> None:
     fake.close()
     assert not fake.is_open
@@ -493,7 +588,7 @@ def test_storage_empty_file_and_interrupted_write(fake: FakeFlipper, rpc: Rpc) -
         ),
         has_next=True,
     )
-    sid = rpc.send(flipper_pb2.Main(storage_stat_request=storage_pb2.StatRequest(path="/ext")))
+    sid = rpc.send(flipper_pb2.Main(storage_stat_request=storage_pb2.StatRequest(path="/ext/empty")))
     first = rpc.recv()
     assert first.command_id == wid and first.command_status == 14
     second = rpc.recv()

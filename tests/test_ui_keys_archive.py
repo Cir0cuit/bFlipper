@@ -14,17 +14,19 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
-from helpers import USB
+import shiboken6
+from helpers import USB, wait_until
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton
 
-from bflipper.core.archive import ArchiveKey, SyncProgress, SyncStage
-from bflipper.core.connection import ConnectionState
-from bflipper.core.keys import FlipperFilePath, KeyType
+from bflipper.core.archive import ArchiveKey, ArchiveStore, SyncProgress, SyncStage
+from bflipper.core.connection import RESTORING_TEXT, ConnectionState, Status
+from bflipper.core.keys import FlipperFilePath, KeyType, index
 from bflipper.core.qt_bridge import DeviceController, NetPool
 from bflipper.core.settings import SKIP_AUTO_SYNC, SettingsStore
 from bflipper.ui.pages import AppContext, archive_common, registered_pages
+from bflipper.ui.pages._base import ShowFolder
 from bflipper.ui.pages.archive import ArchivePage
 from bflipper.ui.pages.archive_list import KeyList
 from bflipper.ui.theme import ThemeManager
@@ -49,15 +51,6 @@ def pump(ms: int = 20) -> None:
         time.sleep(0.005)
 
 
-def wait_until(predicate: Callable[[], Any], timeout: float = 10.0) -> None:
-    """Process Qt events until ``predicate()`` is true."""
-    deadline = time.monotonic() + timeout
-    while not predicate():
-        if time.monotonic() > deadline:
-            raise AssertionError("condition not met in time")
-        pump(10)
-
-
 def click(button: QPushButton) -> None:
     """Click an enabled button."""
     assert button.isEnabled() and button.isVisible(), button.text()
@@ -72,8 +65,11 @@ class Dialogs:
     save_changes: str = "discard"
     save_path: str | None = None
     key_file: str | None = None
+    key_files: list[str] = field(default_factory=list)
+    folder: str | None = None
     message_action: bool = False
     calls: list[tuple[str, str]] = field(default_factory=list)
+    texts: list[str] = field(default_factory=list)
 
     def titles(self, kind: str) -> list[str]:
         """Titles of the dialogs of one kind."""
@@ -85,8 +81,9 @@ def dialogs(monkeypatch: pytest.MonkeyPatch) -> Dialogs:
     """Replace every blocking dialog; answers come from the returned object."""
     stub = Dialogs()
 
-    def confirm(_parent: Any, title: str, _text: str, _ok: str = "OK") -> bool:
+    def confirm(_parent: Any, title: str, text: str, _ok: str = "OK") -> bool:
         stub.calls.append(("confirm", title))
+        stub.texts.append(text)
         return stub.answer
 
     def confirm_transmit(_parent: Any, _settings: Any, key_type: KeyType) -> bool:
@@ -107,6 +104,10 @@ def dialogs(monkeypatch: pytest.MonkeyPatch) -> Dialogs:
     monkeypatch.setattr(archive_common, "ask_save_changes", ask_save_changes)
     monkeypatch.setattr(archive_common, "save_file_name", lambda *_a: stub.save_path)
     monkeypatch.setattr(archive_common, "pick_key_file", lambda *_a: stub.key_file)
+    monkeypatch.setattr(
+        archive_common, "pick_key_files", lambda *_a: stub.key_files or ([stub.key_file] if stub.key_file else [])
+    )
+    monkeypatch.setattr(archive_common, "pick_folder", lambda *_a: stub.folder)
     return stub
 
 
@@ -125,6 +126,8 @@ class Ui:
     navigated: list[str]
     notes: list[str]
     actions: list[object]
+    #: Text and action of the button of each notice that had one.
+    buttons: list[tuple[str, Callable[[], None]]] = field(default_factory=list)
 
     def connect(self) -> None:
         """Connect to the fake Flipper and wait for the automatic sync to finish."""
@@ -159,12 +162,24 @@ def ui(app: QApplication, fake_opener: Any, dialogs: Dialogs) -> Iterator[Ui]:
         actions.append(action)
         return True
 
+    buttons: list[tuple[str, Callable[[], None]]] = []
+
+    def notify(
+        text: str, action_text: str = "", action: Callable[[], None] | None = None, *, error: bool = False
+    ) -> None:
+        notes.append(text)
+        if action is not None:
+            buttons.append((action_text, action))
+
     theme = ThemeManager(app, "light")
-    ctx = AppContext(controller, net, settings, theme, navigated.append, notes.append, open_action)
+    ctx = AppContext(controller, net, settings, theme, navigated.append, notify, open_action)
     page = ArchivePage(ctx)
     page.resize(1100, 850)
     page.show()
-    yield Ui(ctx, page, navigated, notes, actions)
+    yield Ui(ctx, page, navigated, notes, actions, buttons)
+    for dialog in (page.dialog, page.key_screen.dialog):  # one the test looked at and left open
+        if dialog is not None and shiboken6.isValid(dialog):
+            dialog.reject()
     page.shutdown()
     controller.shutdown()
     net.shutdown()
@@ -378,6 +393,25 @@ def test_connect_syncs_and_fills_tabs(ui: Ui, fake: Any) -> None:
     assert ui.page.sync_panel.status.text() == "Synced with your Flipper."
 
 
+def test_folders_that_are_not_synced_can_be_shown_in_files(ui: Ui, fake: Any) -> None:
+    fake.fs["/ext/subghz/Home"] = None
+    ui.connect()
+    panel = ui.page.sync_panel
+    assert "subghz/Home" in panel.detail.text() and panel.files_button.isVisible()
+    click(panel.files_button)
+    assert ui.actions == [ShowFolder("/ext/subghz/Home")]
+
+    fake.fs["/ext/subghz/Work"] = None
+    fake.mtimes["/ext/subghz"] = fake.mtimes.get("/ext/subghz", 0) + 1
+    click(panel.sync_button)
+    assert not panel.files_button.isVisible()
+    ui.wait_sync()
+    click(panel.files_button)
+    assert ui.actions[-1] == ShowFolder("/ext/subghz")  # above both
+    ui.ctx.controller.disconnect_device()
+    wait_until(lambda: not panel.files_button.isVisible())
+
+
 def test_sync_button_shows_progress_and_result(ui: Ui, fake: Any) -> None:
     ui.connect()
     fake.fs["/ext/lfrfid"] = None
@@ -406,6 +440,23 @@ def test_sync_can_be_cancelled(ui: Ui, fake: Any) -> None:
     block.wait(5)
     ui.wait_sync()
     assert ui.page.sync_panel.status.text() == "Sync cancelled."
+
+
+def test_a_link_restored_after_a_cancel_starts_no_sync(ui: Ui, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Over Bluetooth a cancelled read closes the link; the sync that was stopped must stay stopped."""
+    asked: list[int] = []
+    monkeypatch.setattr(ui.page.runner, "request", lambda: asked.append(1))
+    ui.page._state_changed(Status(ConnectionState.CONNECTED, USB))
+    assert asked == [1]
+    ui.page._state_changed(Status(ConnectionState.CONNECTING, USB, message=RESTORING_TEXT))
+    ui.page._state_changed(Status(ConnectionState.CONNECTED, USB))
+    assert asked == [1]
+    # The next lost link is an ordinary one, and so is one that could not be restored at once.
+    for message in ("Connection lost.", RESTORING_TEXT):
+        ui.page._state_changed(Status(ConnectionState.CONNECTING, USB, message=message))
+        ui.page._state_changed(Status(ConnectionState.CONNECTING, USB, message="No Flipper found."))
+        ui.page._state_changed(Status(ConnectionState.CONNECTED, USB))
+    assert asked == [1, 1, 1]
 
 
 def test_skip_auto_sync_setting(ui: Ui) -> None:
@@ -478,3 +529,76 @@ def test_tab_is_remembered(ui: Ui) -> None:
     home = ui.page.home
     home.tabs.setCurrentIndex(home.TABS.index(KeyType.NFC.name))
     assert ui.ctx.settings.get("archive", "tab") == KeyType.NFC.name
+
+
+def test_typing_in_the_search_box_reads_no_files(ui: Ui, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The archive was read when the lists were filled; a letter only filters what is shown."""
+    store = ui.page.store
+    store.add_key(GARAGE, b"Protocol: Princeton\n", note="back gate")
+    store.add_key(CARD, NFC_CARD)
+    home = ui.page.home
+    home.refresh()
+
+    def unexpected(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("the search read the archive again")
+
+    for name in ("list_keys", "parse", "read", "manifest"):
+        monkeypatch.setattr(store, name, unexpected)
+    for text in ("g", "ga", "gat"):
+        home.search.setText(text)
+    assert names(home.results) == ["Garage"]
+    assert home.results.entries()[0].protocol == "Princeton"
+    home.search.setText("nfc/")
+    assert names(home.results) == ["Card"]
+
+
+def test_refresh_parses_only_changed_keys(ui: Ui, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = ui.page.store
+    store.add_key(GARAGE, b"Protocol: Princeton\n")
+    store.add_key(CARD, NFC_CARD)
+    home = ui.page.home
+    home.refresh()
+    parsed: list[str] = []
+    parse = store.parse
+
+    def recorded(key: ArchiveKey) -> Any:
+        parsed.append(key.path.name)
+        return parse(key)
+
+    monkeypatch.setattr(store, "parse", recorded)
+    home.refresh()
+    assert parsed == []
+    store.update_key(GARAGE, content=b"Protocol: KeeLoq\nKey: 1\n")
+    home.refresh()
+    assert parsed == ["Garage.sub"]
+    assert [e.protocol for e in home.lists["all"].entries()] == ["KeeLoq", "NTAG216"]
+    # An NFC card reads its dump once it has one, so the dump counts too.
+    store.set_extra_file(CARD, NFC_CARD.replace(b"NTAG216", b"NTAG213"))
+    home.refresh()
+    assert [e.protocol for e in home.lists["all"].entries()] == ["KeeLoq", "NTAG213"]
+
+
+def test_a_problem_with_the_notes_is_told(ui: Ui, monkeypatch: pytest.MonkeyPatch) -> None:
+    """At the start, and when they cannot be saved; bFlipper tries again when it quits."""
+    store = ui.page.store
+    store.add_key(GARAGE, b"key")
+    ui.page.home.refresh()
+
+    def full(_target: Any, _data: bytes) -> None:
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(index, "write_atomic", full)
+        store.update_key(GARAGE, note="back gate")
+        wait_until(lambda: ui.notes)
+    assert ui.notes[0].startswith("The notes and favorites of your keys could not be saved: ")
+    assert ui.page.home.message.text() == ui.notes[0]
+    ui.page.shutdown()
+    assert ArchiveStore().list_keys()[0].note == "back gate"
+
+    (store.root / "index.json").write_bytes(b"")
+    page = ArchivePage(ui.ctx)
+    wait_until(lambda: len(ui.notes) == 2)
+    assert "was damaged" in ui.notes[1] and page.home.message.text() == ui.notes[1]
+    page.shutdown()
+    page.deleteLater()

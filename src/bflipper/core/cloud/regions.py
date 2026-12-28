@@ -42,6 +42,7 @@ __all__ = [
     "decode_region",
     "encode_region",
     "fetch_bundle",
+    "region_for_update",
     "parse_bundle",
     "read_region_code",
     "should_skip",
@@ -218,6 +219,20 @@ def choose_region(bundle: RegionBundle, *, setting: str | None = None, system: s
         if code is not None:
             return RegionChoice(code, bundle.countries.get(code, bundle.defaults), source)
     return RegionChoice(UNKNOWN_REGION, bundle.defaults, RegionSource.DEFAULT)
+
+
+def region_for_update(client: httpx.Client) -> tuple[RegionChoice | None, str]:
+    """The radio region to write before a firmware update, or why it is not known (blocking).
+
+    Without the region server the installer goes on with the region data the Flipper has;
+    :func:`bflipper.core.updater.install` decides what happens when it has none.
+    """
+    try:
+        bundle = fetch_bundle(client)
+    except RegionError as exc:
+        logger.info("no region data: %s", exc)
+        return None, "Cannot reach the region server. Check the internet connection." if exc.code == 0 else str(exc)
+    return choose_region(bundle, system=system_country()), ""
 
 
 def encode_region(code: str, bands: tuple[Band, ...]) -> bytes:

@@ -577,7 +577,7 @@ def _wait_closed(fake: Any) -> None:
 
 def test_hung_rpc_service_costs_one_timeout(make_service: Any, events: Events, fake: Any) -> None:
     def opener(_target: SavedDevice) -> FlipperDevice:
-        return FlipperDevice.open("fake", serial_factory=lambda _port: fake, stream_screen=False, default_timeout=0.3)
+        return FlipperDevice.open("fake", serial_factory=fake.open_port, stream_screen=False, default_timeout=0.3)
 
     fake.rpc_hung = True
     service = make_service(opener, reconnect_delays=(30.0,))  # no second attempt during the test
@@ -604,7 +604,7 @@ def test_request_without_reply_while_reading_the_info_gets_the_restart_advice(
     make_service: Any, events: Events, fake: Any
 ) -> None:
     def opener(_target: SavedDevice) -> FlipperDevice:
-        device = FlipperDevice.open("fake", serial_factory=lambda _port: fake, stream_screen=False, default_timeout=0.3)
+        device = FlipperDevice.open("fake", serial_factory=fake.open_port, stream_screen=False, default_timeout=0.3)
         fake.rpc_hung = True  # the session started, then the RPC service stopped answering
         return device
 
@@ -639,7 +639,7 @@ def test_hung_flipper_left_during_its_open_says_nothing_about_the_next_one(
     def opener(target: SavedDevice) -> FlipperDevice:
         opens.append(target)
         fake.rpc_hung = target == USB  # only the first Flipper's RPC service hangs
-        device = FlipperDevice.open("fake", serial_factory=lambda _port: fake, stream_screen=False, default_timeout=0.3)
+        device = FlipperDevice.open("fake", serial_factory=fake.open_port, stream_screen=False, default_timeout=0.3)
         if target == USB:
             assert device.rpc_silent
             opening.set()

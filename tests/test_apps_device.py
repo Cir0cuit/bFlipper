@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import base64
+import dataclasses
 import functools
 import hashlib
+import json
+import struct
 import threading
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -16,7 +19,7 @@ import pytest
 from helpers import USB, Recorder
 
 from bflipper.core import apps
-from bflipper.core.apps import AppBusy, AppState, FapPackage, Manifest, NoSdCard
+from bflipper.core.apps import AppState, FapPackage, Manifest, NoSdCard
 from bflipper.core.cloud.catalog import (
     ApiVersion,
     AppShort,
@@ -29,10 +32,13 @@ from bflipper.core.cloud.catalog import (
 )
 from bflipper.core.connection import ConnectionState
 from bflipper.core.device_service import DeviceService, ServiceEvents
+from bflipper.core.emulate import FlipperBusy
 from bflipper.core.worker import JobContext
 from bflipper.flipper.device import FlipperDevice
 from bflipper.flipper.errors import FlipperCancelled, RpcError
 from bflipper.flipper.proto import flipper_pb2
+from bflipper.flipper.testing.fake_flipper import FakeFlipper
+from bflipper.flipper.testing.firmware import FirmwareProfile
 
 API = ApiVersion(87, 1)
 F7 = Target("f7", API)
@@ -141,7 +147,7 @@ def catalog(server: Catalog) -> CatalogClient:
 
 @pytest.fixture
 def device(fake: Any) -> Iterator[FlipperDevice]:
-    dev = FlipperDevice.open("fake", serial_factory=lambda _port: fake, stream_screen=False)
+    dev = FlipperDevice.open("fake", serial_factory=fake.open_port, stream_screen=False)
     try:
         yield dev
     finally:
@@ -514,6 +520,105 @@ def test_failed_restore_keeps_the_app_and_the_backup(
     assert fake.fs["/ext/apps_manifests/snake20.fim"] == SNAKE_FIM and backup.is_file()
 
 
+# After a firmware update: it unpacks the firmware's own .fap files again and leaves the manifests alone.
+
+SNAKE = "/ext/apps/Games/snake20.fap"
+SNAKE_MANIFEST = "/ext/apps_manifests/snake20.fim"
+
+
+def fap_for(major: int, minor: int, content: bytes = b"") -> bytes:
+    """A .fap with the start of a real manifest (``application_manifest.h``)."""
+    return b"\x7fELF" + b"\0" * 60 + struct.pack("<IIHHH", 0x52474448, 1, minor, major, 7) + content
+
+
+@pytest.fixture
+def replaced(device: FlipperDevice, fake: Any, tmp_path: Path) -> Path:
+    """The catalog's Snake replaced the firmware's one, built for API 87.1; returns the backup."""
+    put(fake, SNAKE, fap_for(87, 1, b"firmware"))
+    backup = tmp_path / "snake20.fap"
+    apps.install_package(device, ctx(), FapPackage(installed(), FAP), backup=backup)
+    return backup
+
+
+def test_an_app_the_firmware_update_brought_back_is_kept(device: FlipperDevice, fake: Any, replaced: Path) -> None:
+    new = fap_for(87, 3, b"newer firmware")
+    fake.fs[SNAKE] = new
+    assert apps.uninstall(device, ctx(), installed(), backup=replaced) is True
+    assert fake.fs[SNAKE] == new and SNAKE_MANIFEST not in fake.fs
+    assert list(replaced.parent.iterdir()) == []  # neither the backup nor its record is left
+
+
+def test_a_backup_for_another_api_is_not_put_back(
+    device: FlipperDevice, fake: Any, replaced: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(apps, "read_target", lambda _device: Target("f7", ApiVersion(88, 0)))
+    assert apps.backup_outdated(replaced, Target("f7", ApiVersion(88, 0)))
+    assert not apps.backup_outdated(replaced, Target("f7", ApiVersion(87, 9)))
+    assert apps.uninstall(device, ctx(), installed(), backup=replaced) is False
+    assert SNAKE not in fake.fs and SNAKE_MANIFEST not in fake.fs and not replaced.exists()
+
+
+def test_a_backup_of_an_earlier_bflipper_has_no_record(
+    device: FlipperDevice, fake: Any, replaced: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old = replaced.read_bytes()
+    replaced.with_name(replaced.name + ".json").unlink()
+    fake.fs[SNAKE] = b"nobody knows whose this is"
+    assert apps.uninstall(device, ctx(), installed(), backup=replaced) is True  # as before
+    assert fake.fs[SNAKE] == old
+    # Its API is in the file itself, so an outdated one is known without a record.
+    put(fake, SNAKE_MANIFEST, SNAKE_FIM)
+    replaced.write_bytes(old)
+    monkeypatch.setattr(apps, "read_target", lambda _device: Target("f7", ApiVersion(88, 0)))
+    assert apps.uninstall(device, ctx(), installed(), backup=replaced) is False
+
+
+def test_an_update_by_the_mobile_app_is_not_taken_for_the_firmwares(
+    device: FlipperDevice, fake: Any, replaced: Path
+) -> None:
+    phone = dataclasses.replace(installed(), version_uid="ver-3")
+    fake.fs[SNAKE], fake.fs[SNAKE_MANIFEST] = FAP + b"3", phone.encode()
+    assert apps.uninstall(device, ctx(), phone, backup=replaced) is True
+    assert fake.fs[SNAKE] == fap_for(87, 1, b"firmware")
+
+
+@pytest.mark.parametrize("recorded", [True, False], ids=["recorded", "old record"])
+def test_a_rebuild_of_the_same_version_by_the_mobile_app_is_the_catalogs(
+    device: FlipperDevice, fake: Any, replaced: Path, monkeypatch: pytest.MonkeyPatch, recorded: bool
+) -> None:
+    """The catalog builds a version again for a new API and keeps its id."""
+    rebuilt = dataclasses.replace(installed(), sdk_api=ApiVersion(88, 0))
+    fake.fs[SNAKE], fake.fs[SNAKE_MANIFEST] = fap_for(88, 0, b"catalog"), rebuilt.encode()
+    monkeypatch.setattr(apps, "read_target", lambda _device: Target("f7", ApiVersion(88, 0)))
+    if not recorded:  # one of an earlier bFlipper has no API: then the content decides, as before
+        record = replaced.with_name(replaced.name + ".json")
+        record.write_text(json.dumps({k: v for k, v in json.loads(record.read_text()).items() if k != "sdk_api"}))
+    assert apps.uninstall(device, ctx(), rebuilt, backup=replaced) is not recorded
+    assert (SNAKE in fake.fs) is not recorded and SNAKE_MANIFEST not in fake.fs and not replaced.exists()
+
+
+def test_updating_an_app_after_a_firmware_update_renews_the_backup(
+    device: FlipperDevice, fake: Any, replaced: Path
+) -> None:
+    new = fap_for(87, 3, b"newer firmware")
+    fake.fs[SNAKE] = new
+    update = dataclasses.replace(installed(), version_uid="ver-3")
+    apps.install_package(device, ctx(), FapPackage(update, FAP + b"3"), backup=replaced)
+    assert replaced.read_bytes() == new and fake.fs[SNAKE] == FAP + b"3"
+    # The next update finds its own file, so the backup stays.
+    apps.install_package(device, ctx(), FapPackage(update, FAP + b"4"), backup=replaced)
+    assert replaced.read_bytes() == new
+    assert apps.uninstall(device, ctx(), update, backup=replaced) is True
+    assert fake.fs[SNAKE] == new
+
+
+def test_an_app_without_a_backup_gets_none_from_an_update(device: FlipperDevice, fake: Any, tmp_path: Path) -> None:
+    backup = tmp_path / "snake20.fap"
+    apps.install_package(device, ctx(), FapPackage(installed(), FAP), backup=backup)
+    apps.install_package(device, ctx(), FapPackage(installed(), FAP + b"2"), backup=backup)
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_load_apps_finds_bundled_faps(device: FlipperDevice, fake: Any, tmp_path: Path) -> None:
     put(fake, "/ext/apps/Games/snake20.fap", FAP)
     put(fake, "/ext/apps_manifests/snake20.fim", SNAKE_FIM)
@@ -551,12 +656,69 @@ def test_open_app(device: FlipperDevice, fake: Any) -> None:
     put(fake, "/ext/apps/Games/snake20.fap", FAP)
     apps.open_app(device, ctx(), installed())
     assert fake.ui.running_app == "/ext/apps/Games/snake20.fap"
-    with pytest.raises(AppBusy):
+    with pytest.raises(FlipperBusy):
         apps.open_app(device, ctx(), installed())
 
 
+@pytest.mark.parametrize("built", ["86.0", "88.0", "87.2"])
+def test_an_app_for_another_api_is_not_started(device: FlipperDevice, fake: Any, built: str) -> None:
+    put(fake, SNAKE, FAP)
+    with pytest.raises(apps.AppOutdated, match="built for another firmware version"):
+        apps.open_app(device, ctx(), dataclasses.replace(installed(), sdk_api=ApiVersion.parse(built)))
+    assert not any(m.WhichOneof("content") == "app_start_request" for m in fake.rpc_requests)
+
+
+@pytest.mark.parametrize("with_backup", [True, False], ids=["backup", "no backup"])
+def test_the_firmwares_own_app_under_an_old_manifest_is_started(
+    device: FlipperDevice, fake: Any, replaced: Path, monkeypatch: pytest.MonkeyPatch, with_backup: bool
+) -> None:
+    """A firmware update wrote its own app for the new API over the one from the catalog."""
+    backup = replaced if with_backup else None
+    monkeypatch.setattr(apps, "read_target", lambda _device: Target("f7", ApiVersion(88, 0)))
+    with pytest.raises(apps.AppOutdated):
+        apps.open_app(device, ctx(), installed(), backup=backup)
+    fake.fs[SNAKE] = fap_for(87, 1, b"firmware")  # an app that this firmware does not start either
+    with pytest.raises(apps.AppOutdated):
+        apps.open_app(device, ctx(), installed(), backup=backup)
+    fake.fs[SNAKE] = fap_for(88, 0, b"newer firmware")
+    apps.open_app(device, ctx(), installed(), backup=backup)
+    assert fake.ui.running_app == SNAKE
+
+
+def test_an_outdated_app_with_a_record_is_not_read(
+    device: FlipperDevice, replaced: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(apps, "read_target", lambda _device: Target("f7", ApiVersion(88, 0)))
+    monkeypatch.setattr(device, "storage_read", lambda *_a: pytest.fail("reads the whole app"))
+    with pytest.raises(apps.AppOutdated):
+        apps.open_app(device, ctx(), installed(), backup=replaced)
+
+
+def test_open_on_every_firmware(any_firmware: FirmwareProfile, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Momentum and the other forks ask before they start an app for another API; "Cancel" crashes Momentum."""
+    monkeypatch.setattr(apps, "_APP_START_TIMEOUT", 0.5)
+    major, minor = any_firmware.api
+    fake = FakeFlipper(firmware=any_firmware)
+    fake.install_fap(SNAKE, api=(major - 1, minor))
+    device = FlipperDevice.open("fake", serial_factory=fake.open_port, stream_screen=False)
+    try:
+        with pytest.raises(apps.AppOutdated):
+            apps.open_app(device, ctx(), dataclasses.replace(installed(), sdk_api=ApiVersion(major - 1, minor)))
+        assert fake.ui.screen != "dialog"
+        # A manifest that does not name the API: only the Flipper knows, and it may ask.
+        asks = any_firmware.api_mismatch != "error"
+        with pytest.raises(apps.AppNotStarted if asks else RpcError) as info:
+            apps.open_app(device, ctx(), dataclasses.replace(installed(), sdk_api=None))
+        assert (fake.ui.screen == "dialog") is asks
+        assert ("Look at its screen" in str(info.value)) is asks and "LEFT + BACK" not in str(info.value)
+        assert not fake.crashes
+    finally:
+        device.close()
+        fake.shutdown()
+
+
 def test_open_missing_app(device: FlipperDevice) -> None:
-    with pytest.raises(RpcError):
+    with pytest.raises(apps.AppGone, match="not on the Flipper any more"):
         apps.open_app(device, ctx(), installed())
 
 

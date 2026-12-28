@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from bflipper.core import paths
+from bflipper.core.keys.atomic import replace_file
 
 __all__ = ["STATE_FILE_NAME", "UpdateState"]
 
@@ -88,7 +89,7 @@ class UpdateState:
                 out.write(text)
                 out.flush()
                 os.fsync(out.fileno())
-            os.replace(name, path)
+            replace_file(name, path)
         except BaseException:
             with contextlib.suppress(OSError):
                 os.unlink(name)
