@@ -1044,7 +1044,8 @@ def test_cleanup_without_a_download_folder() -> None:
 
 @linux_only
 def test_cleanup_removes_the_staging_folder(appimage: Path) -> None:
-    apply_update(new_appimage(), popen=forbidden, run=SelfTest())
+    got = downloaded("bFlipper-999.0.0-x86_64.AppImage", version="999.0.0")  # newer than any release
+    apply_update(got, popen=forbidden, run=SelfTest({"ok": True, "version": "999.0.0"}))
     assert (staging(appimage) / "previous").is_file()
     left = staging(appimage) / "staged"
     left.write_bytes(b"left by a crash")
@@ -1054,7 +1055,7 @@ def test_cleanup_removes_the_staging_folder(appimage: Path) -> None:
     cleanup_after_start()
     assert [p.name for p in appimage.parent.iterdir()] == [appimage.name]
     assert appimage.read_bytes() == NEW
-    assert {p.name for p in folder.iterdir()} == kept | {"bFlipper-0.2.0-x86_64.AppImage"}  # 0.2.0 is newer
+    assert {p.name for p in folder.iterdir()} == kept | {got.path.name}
 
 
 @linux_only
